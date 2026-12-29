@@ -11,6 +11,7 @@ from PIL import Image, ImageColor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lottie_file  # noqa: E402
+import lottie_optimize  # noqa: E402
 from lottie_file import Stop  # noqa: E402
 
 PROVIDER = "thorvg"
@@ -91,7 +92,8 @@ def _check(result):
         raise RuntimeError(f"ThorVG could not draw the animation: {result.name}")
 
 
-HANDLERS = {"animation.render.frames": render_frames}
+HANDLERS = {"animation.render.frames": render_frames,
+            "animation.lottie.optimize": lottie_optimize.optimize}
 
 
 def invoke(params):
