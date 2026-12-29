@@ -12,6 +12,10 @@ import unicodedata
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import react_component  # noqa: E402
+
 import cssselect2
 import tinycss2
 from scour import scour as scour_mod
@@ -1799,6 +1803,9 @@ def invoke(params):
             f.write(out_svg)
         return {"outputs": {"vector": {"path": out, "format": "svg", "props": {"viewBox": vb}}}}
 
+    if cap == "vector.convert.react-component@1":
+        return react_component.convert(src, svg_text, s, out_dir)
+
     raise ValueError(f"unsupported capability: {cap}")
 
 
@@ -1811,7 +1818,7 @@ def main():
         try:
             method = req.get("method")
             if method == "describe":
-                res = {"provider": 'scour', "upstream_version": '0.38.2', "bindings": ['vector.svg.optimize@1', 'vector.svg.recolor@1', 'vector.svg.crop-to-content@1', 'vector.analyze.properties@1']}
+                res = {"provider": 'scour', "upstream_version": '0.38.2', "bindings": ['vector.svg.optimize@1', 'vector.svg.recolor@1', 'vector.svg.crop-to-content@1', 'vector.analyze.properties@1', 'vector.convert.react-component@1']}
             elif method == "invoke":
                 res = invoke(req.get("params") or {})
             elif method == "shutdown":
@@ -1823,7 +1830,7 @@ def main():
             sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
         except Exception as exc:
             err = {"code": -32000, "message": str(exc),
-                   "data": {"code": "scour.failed", "message": str(exc), "fix": ""}}
+                   "data": {"code": "scour.failed", "message": str(exc), "fix": getattr(exc, "fix", "")}}
             sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "error": err}) + "\n")
         sys.stdout.flush()
 
