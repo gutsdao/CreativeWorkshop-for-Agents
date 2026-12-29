@@ -35,8 +35,8 @@ jobs:
   checks:
     # The tool tests have a machine of their own: together with the other checks they do not finish in time.
     name: ${{ matrix.part }} (${{ matrix.os }})
-    # Allow the Ubuntu and Windows provider suites enough time to finish.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 40 || matrix.os == 'ubuntu-latest' && 30 || 20 }}
+    # Allow every suite enough time to finish. The macOS machines are the slowest.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || matrix.os == 'windows-latest' && 40 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -45,6 +45,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"     # so that a log that ends early shows how far it came
     defaults:
       run:
         shell: bash

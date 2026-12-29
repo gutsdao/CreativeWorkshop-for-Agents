@@ -13,6 +13,7 @@ from scipy import ndimage
 from skimage import color, exposure, feature, filters, io, measure, metrics, restoration, transform, util
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # it runs isolated: name our own folder
+import low_light  # noqa: E402
 import screen_print  # noqa: E402
 
 PROVIDER = "scikit-image"
@@ -415,6 +416,37 @@ def color_match(inp, s, out_dir, reference):
     return made
 
 
+def enhance_low_light(inp, s, out_dir):
+    rgb, alpha = _load_rgb(inp)
+    if alpha is not None and not alpha.any():
+        made = _save_png(rgb, alpha, out_dir, icc=_profile(inp), dpi=_resolution(inp))
+        made["image"]["props"].update(changed=False, brightness_before=0.0, brightness_after=0.0)
+        return made
+    seen = hidden = None
+    if alpha is not None and alpha.min() < 1:
+        # Use nearby colours for filtering, but leave the original hidden pixels in the file.
+        if alpha.min() == 0:
+            hidden = rgb[alpha == 0]
+            rgb = _spread(rgb, alpha)
+        seen = alpha > (0.5 if alpha.max() > 0.5 else 0)
+    # The photo stays in its own colour space, as sRGB cannot hold all colours of a phone or a camera.
+    rgb = rgb.astype(np.float32)
+    result = low_light.brighten(rgb, seen, float(s.get("strength", 1)), float(s.get("clean", 0.5)))
+    if hidden is not None:
+        rgb[alpha == 0] = hidden
+        if result is not None:
+            result[alpha == 0] = hidden
+    changed = result is not None and float(np.abs(result - rgb).max()) >= 0.5 / 255
+    result = result if changed else rgb
+    made = _save_png(result, alpha, out_dir, icc=_profile(inp), dpi=_resolution(inp))
+    # The average of the pixels that show, from 0 for black to 100 for white.
+    for name, picture in (("brightness_before", rgb), ("brightness_after", result)):
+        shown = (picture @ low_light.LUMA) if seen is None else (picture @ low_light.LUMA)[seen]
+        made["image"]["props"][name] = round(100 * float(shown.mean(dtype=np.float64)), 1)
+    made["image"]["props"]["changed"] = changed
+    return made
+
+
 def analyze_compare(inp, s, out_dir):
     rgb1, alpha1 = _load_rgb(inp)
     ref_path = str(s.get("reference") or "").strip()
@@ -543,6 +575,24 @@ def restore_deblur(inp, s, out_dir):
     return _save_png(result, alpha, out_dir, icc=_profile(inp), dpi=_resolution(inp))
 
 
+def geometry_straighten(inp, s, out_dir):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
+    import straighten
+    rgb, alpha = _load_rgb(inp)
+    corners = str(s.get("corners", "crop"))
+    found = straighten.lean(color.rgb2gray(_spread(rgb, alpha)), float(s.get("max_tilt", 15)), str(s.get("lines", "both")))
+    turned = round(found, 2) if found is not None else 0.0
+    if turned:
+        rgb, opacity = straighten.level(rgb, alpha, found, corners)
+        alpha = opacity if alpha is not None or corners == "transparent" else None
+    result = _save_png(rgb, alpha, out_dir, icc=_profile(inp), dpi=_resolution(inp))
+    # Counter-clockwise, as image.geometry.rotate counts, so the same number repeats the turn by hand.
+    result["image"]["props"].update({"turned": turned + 0.0, "lines_found": found is not None})
+    if found is None:
+        result["image"]["props"]["warnings"] = ["No clear level or upright lines were found, so the picture was left as it is."]
+    return result
+
+
 def convert_paint_by_numbers(inp, s, out_dir):
     if os.path.dirname(__file__) not in sys.path:
         sys.path.insert(0, os.path.dirname(__file__))    # python -I leaves the adapter's own folder out
@@ -577,7 +627,9 @@ HANDLERS = {
     "image.restore.deblur": restore_deblur,
     "image.filter.edge-detect": filter_edge_detect,
     "image.geometry.perspective": geometry_perspective,
+    "image.geometry.straighten": geometry_straighten,
     "material.texture.maps": texture_maps,
+    "image.enhance.low-light": enhance_low_light,
 }
 
 
