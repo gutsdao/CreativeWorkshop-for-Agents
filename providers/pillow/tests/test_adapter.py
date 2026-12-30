@@ -3201,5 +3201,8 @@ class FramesAlignTest(unittest.TestCase):
                              capture_output=True, text=True, encoding="utf-8").stdout
         self.assertIn("animation.frames.align@1", json.loads(out)["result"]["bindings"])
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_dither import DitherTests  # noqa: E402, F401
+
 if __name__ == "__main__":
     unittest.main()
