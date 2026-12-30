@@ -246,7 +246,25 @@ def brighten_faces(path, settings, out_dir):
                             "check the settings with: bin/cw describe image.adjust.brighten-faces") from exc
 
 
-HANDLERS = {"image.adjust.brighten-faces": ("image", brighten_faces),
+
+
+def interpolate_keyframes(path, settings, out_dir):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import inbetween
+    try:
+        return inbetween.interpolate(path, settings, out_dir)
+    except inbetween.Unreadable as exc:
+        raise ProviderError("input.unreadable", str(exc), "check that the input is a valid ZIP archive of image files") from exc
+    except inbetween.Unsuitable as exc:
+        raise ProviderError("input.unsuitable", str(exc), exc.fix) from exc
+    except ValueError as exc:
+        raise ProviderError("input.invalid", str(exc),
+                            "check the settings with: bin/cw describe animation.keyframe.interpolate") from exc
+
+
+HANDLERS = {"animation.keyframe.interpolate": ("frames", interpolate_keyframes),
+            "image.adjust.brighten-faces": ("image", brighten_faces),
             "image.composite.merge-exposures": ("image", merge_exposures),
             "image.composite.panorama": ("image", stitch_panorama),
             "video.analyze.global-motion": ("video", global_motion_report),
