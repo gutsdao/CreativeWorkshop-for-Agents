@@ -87,6 +87,7 @@ CAPABILITY_FIXTURES = {
     "document.pdf.detach-attachments": os.path.join(ROOT, "conformance", "fixtures", "document", "attachments.pdf"),
     "document.convert.markdown-to-pdf": os.path.join(ROOT, "conformance", "fixtures", "document", "sample.md"),
     "video.analyze.track-faces": os.path.join(ROOT, "conformance", "fixtures", "video", "face.mp4"),
+    "video.analyze.character-consistency": os.path.join(ROOT, "conformance", "fixtures", "video", "character-drift.mp4"),
     "video.audio.sync": os.path.join(ROOT, "conformance", "fixtures", "video", "take.mp4"),
     "video.timeline.multicam": os.path.join(ROOT, "conformance", "fixtures", "archive", "multicam.zip"),
     "video.timeline.export-edit": os.path.join(ROOT, "conformance", "fixtures", "data", "export-edit.json"),
@@ -121,6 +122,10 @@ EXTRA_FIXTURES = {      # when a second input needs more than any file of its ty
     "animation.sprite.unpack": {"atlas": os.path.join(ROOT, "conformance", "fixtures", "data", "sprites.json")},
     "document.pdf.mail-merge": {"data": os.path.join(ROOT, "conformance", "fixtures", "data", "forms.csv")},
     "video.color.match-look": {"reference": FIXTURES["Video"]},
+    "video.analyze.character-consistency": {
+        "reference": os.path.join(ROOT, "conformance", "fixtures", "image", "character-ref.png"),
+        "extra_references": None,
+    },
     "video.audio.match-mix": {"reference": FIXTURES["Video"]},
     "video.audio.sync": {"audio": os.path.join(ROOT, "conformance", "fixtures", "audio", "speech.flac")},
     "video.timeline.multicam": {"audio": None, "edit": None},
