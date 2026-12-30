@@ -19,6 +19,8 @@ MAX_SIDE = 4096
 MAX_PIXELS = 16 * 1024 * 1024
 MIN_SIDE = 8
 ZIP_FIXED_TIME = (2020, 1, 1, 0, 0, 0)
+# Upper bound on the decoded size of all key drawings together (width x height x 4 bytes each).
+MAX_TOTAL_DECODED_BYTES = 2 * 1024 * 1024 * 1024
 
 NAMED_BEZIERS = {
     "linear": (0.0, 0.0, 1.0, 1.0),
@@ -83,19 +85,98 @@ def _to_bgra8(image, filename):
     raise Unreadable(f"unsupported channel count ({channels}) in {filename!r}")
 
 
-def load_keyframes(archive_path):
-    """Read and validate two or more same-size key drawings from a ZIP archive."""
-    if not os.path.isfile(archive_path):
-        raise Unreadable(f"archive not found: {archive_path}")
-    try:
-        zf = zipfile.ZipFile(archive_path, "r")
-    except (zipfile.BadZipFile, OSError) as exc:
-        raise Unreadable(f"input is not a valid ZIP archive: {exc}") from exc
+def _header_dimensions(raw):
+    """Return (width, height) from a PNG, BMP or JPEG header without decoding pixels, or None."""
+    if len(raw) >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[12:16] == b"IHDR":
+        return int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
+    if len(raw) >= 26 and raw[:2] == b"BM":
+        width = int.from_bytes(raw[18:22], "little", signed=True)
+        height = int.from_bytes(raw[22:26], "little", signed=True)
+        if width > 0 and height != 0:
+            return width, abs(height)
+        return None
+    if len(raw) >= 4 and raw[:2] == b"\xff\xd8":
+        pos = 2
+        while pos + 4 <= len(raw):
+            if raw[pos] != 0xFF:
+                return None
+            marker = raw[pos + 1]
+            if marker == 0xFF:
+                pos += 1
+                continue
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                pos += 2
+                continue
+            if marker in (0xDA, 0xD9):
+                return None
+            seg_len = int.from_bytes(raw[pos + 2:pos + 4], "big")
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if pos + 9 > len(raw):
+                    return None
+                height = int.from_bytes(raw[pos + 5:pos + 7], "big")
+                width = int.from_bytes(raw[pos + 7:pos + 9], "big")
+                return (width, height) if width and height else None
+            if seg_len < 2:
+                return None
+            pos += 2 + seg_len
+    return None
 
-    names_and_frames = []
-    total_bytes = 0
-    with zf:
-        infos = [info for info in zf.infolist() if not info.is_dir()]
+
+def _check_dimensions(width, height, filename):
+    if width < MIN_SIDE or height < MIN_SIDE:
+        raise Unsuitable(
+            f"keyframe {filename!r} is too small ({width}x{height}; minimum is {MIN_SIDE}x{MIN_SIDE})",
+            "supply key drawings that are at least 8x8 pixels",
+        )
+    if width > MAX_SIDE or height > MAX_SIDE or width * height > MAX_PIXELS:
+        raise Unsuitable(
+            f"keyframe {filename!r} is too large ({width}x{height}; limit is {MAX_SIDE}px per side and 16M pixels)",
+            "downscale the key drawings before interpolating",
+        )
+
+
+def _too_much_decoded(total_pixels):
+    decoded_bytes = total_pixels * 4
+    if decoded_bytes > MAX_TOTAL_DECODED_BYTES:
+        raise Unsuitable(
+            f"the key drawings decode to about {decoded_bytes / (1024 * 1024):.0f} MiB in total, "
+            f"exceeding the {MAX_TOTAL_DECODED_BYTES // (1024 * 1024)} MiB limit",
+            "downscale the key drawings or split the sequence into smaller archives",
+        )
+
+
+class KeyframeArchive:
+    """Validated key drawings in a ZIP archive, decoded one at a time on demand.
+
+    Only the archive index is kept in memory; callers decode the one or two key
+    drawings they currently need, so memory does not grow with the key count.
+    """
+
+    def __init__(self, archive_path):
+        if not os.path.isfile(archive_path):
+            raise Unreadable(f"archive not found: {archive_path}")
+        try:
+            self._zf = zipfile.ZipFile(archive_path, "r")
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise Unreadable(f"input is not a valid ZIP archive: {exc}") from exc
+        try:
+            self._index()
+        except BaseException:
+            self._zf.close()
+            raise
+
+    def close(self):
+        self._zf.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def _index(self):
+        infos = [info for info in self._zf.infolist() if not info.is_dir()]
         for info in infos:
             if not _is_safe_member(info.filename):
                 raise Unsuitable(
@@ -124,8 +205,7 @@ def load_keyframes(archive_path):
                 "split the sequence into shorter batches of at most 200 keyframes",
             )
 
-        expected_shape = None
-        first_name = None
+        total_bytes = 0
         for info in image_infos:
             if info.file_size > MAX_MEMBER_BYTES:
                 raise Unsuitable(
@@ -138,38 +218,92 @@ def load_keyframes(archive_path):
                     "total uncompressed archive size exceeds the 256 MB limit",
                     "reduce keyframe resolution or split the sequence into smaller archives",
                 )
-            raw = zf.read(info)
-            if len(raw) > MAX_MEMBER_BYTES:
-                raise Unsuitable(
-                    f"keyframe {info.filename!r} exceeds the per-file size limit",
-                    "resize keyframes before packing",
-                )
-            decoded = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_UNCHANGED)
-            bgra = _to_bgra8(decoded, info.filename)
+
+        # Check the total decoded size from image headers before any key drawing is decoded,
+        # so an oversized sequence is refused without decoding (or retaining) the remaining keys.
+        header_pixels = 0
+        headers_complete = True
+        for info in image_infos:
+            with self._zf.open(info) as member:
+                head = member.read(65536)
+            dims = _header_dimensions(head)
+            if dims is None:
+                headers_complete = False
+                continue
+            header_pixels += dims[0] * dims[1]
+            _too_much_decoded(header_pixels)
+
+        self.infos = image_infos
+        self.names = [info.filename for info in image_infos]
+        self._check_headers_complete = not headers_complete
+
+    def __len__(self):
+        return len(self.infos)
+
+    def read_raw(self, index):
+        info = self.infos[index]
+        raw = self._zf.read(info)
+        if len(raw) > MAX_MEMBER_BYTES:
+            raise Unsuitable(
+                f"keyframe {info.filename!r} exceeds the per-file size limit",
+                "resize keyframes before packing",
+            )
+        return raw
+
+    def decode(self, index, raw=None):
+        """Decode one key drawing to BGRA8 and check its per-image size limits."""
+        filename = self.names[index]
+        if raw is None:
+            raw = self.read_raw(index)
+        decoded = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_UNCHANGED)
+        bgra = _to_bgra8(decoded, filename)
+        height, width = bgra.shape[:2]
+        _check_dimensions(width, height, filename)
+        return bgra
+
+    def inspect(self):
+        """Decode every key once, one at a time, to validate sizes and gather sequence-wide facts.
+
+        Returns (width, height, has_alpha, matte, warnings). No decoded key is kept.
+        """
+        expected_shape = None
+        first_name = None
+        has_alpha = False
+        lumas = []
+        warnings = []
+        total_pixels = 0
+        for index, filename in enumerate(self.names):
+            bgra = self.decode(index)
             height, width = bgra.shape[:2]
-            if width < MIN_SIDE or height < MIN_SIDE:
-                raise Unsuitable(
-                    f"keyframe {info.filename!r} is too small ({width}x{height}; minimum is {MIN_SIDE}x{MIN_SIDE})",
-                    "supply key drawings that are at least 8x8 pixels",
-                )
-            if width > MAX_SIDE or height > MAX_SIDE or width * height > MAX_PIXELS:
-                raise Unsuitable(
-                    f"keyframe {info.filename!r} is too large ({width}x{height}; limit is {MAX_SIDE}px per side and 16M pixels)",
-                    "downscale the key drawings before interpolating",
-                )
             if expected_shape is None:
                 expected_shape = (height, width)
-                first_name = info.filename
+                first_name = filename
             elif (height, width) != expected_shape:
                 eh, ew = expected_shape
                 raise Unsuitable(
-                    f"keyframe {info.filename!r} is {width}x{height}, which does not match {first_name!r} ({ew}x{eh})",
+                    f"keyframe {filename!r} is {width}x{height}, which does not match {first_name!r} ({ew}x{eh})",
                     "align all keyframes onto one shared canvas first (for example with animation.frames.align)",
                 )
-            names_and_frames.append((info.filename, bgra))
-
-    has_alpha = any(int(frame[:, :, 3].min()) < 255 for _, frame in names_and_frames)
-    return names_and_frames, has_alpha
+            if self._check_headers_complete:
+                total_pixels += width * height
+                _too_much_decoded(total_pixels)
+            alpha = bgra[:, :, 3]
+            if int(alpha.min()) < 255:
+                has_alpha = True
+            if int(alpha.max()) == 0:
+                warnings.append(f"Keyframe {index + 1} ({filename}) is completely transparent with no visible pixels.")
+            mask = alpha > 16
+            if np.any(mask):
+                bgr = bgra[:, :, :3][mask].astype(np.float32)
+                luma = 0.114 * bgr[:, 0] + 0.587 * bgr[:, 1] + 0.299 * bgr[:, 2]
+                lumas.append(float(luma.mean()))
+            del bgra, alpha, mask
+        height, width = expected_shape
+        if not has_alpha or not lumas:
+            matte = 255
+        else:
+            matte = 255 if (sum(lumas) / len(lumas)) < 160.0 else 0
+        return width, height, has_alpha, matte, warnings
 
 
 def parse_bezier(text):
@@ -493,62 +627,81 @@ def _synthesize_frame(premul0, premul1, flow_fwd, flow_bwd, rel_fwd, rel_bwd, t,
     return _unpremultiply(blended)
 
 
-def _write_preview_mp4(frames_bgra, has_alpha, matte, fps, out_path):
-    """Encode the interpolated sequence as a deterministic H.264 MP4 preview."""
-    height, width = frames_bgra[0].shape[:2]
-    pad_w = width % 2
-    pad_h = height % 2
-    enc_w = width + pad_w
-    enc_h = height + pad_h
-    ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+class _PreviewWriter:
+    """Encode frames into a deterministic H.264 MP4 preview as they are produced."""
 
-    cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-v", "error",
-        "-f", "rawvideo",
-        "-pix_fmt", "bgr24",
-        "-s", f"{enc_w}x{enc_h}",
-        "-r", f"{fps:.6f}",
-        "-i", "-",
-        "-an",
-        "-c:v", "libx264",
-        "-pix_fmt", "yuv420p",
-        "-crf", "20",
-        "-preset", "fast",
-        "-threads", "1",
-        "-fflags", "+bitexact",
-        "-flags:v", "+bitexact",
-        "-movflags", "+faststart",
-        "-metadata", "creation_time=1970-01-01T00:00:00Z",
-        out_path,
-    ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    try:
-        for bgra in frames_bgra:
-            if has_alpha:
-                alpha = bgra[:, :, 3:4].astype(np.float32) / 255.0
-                bgr = np.clip(
-                    np.round(bgra[:, :, :3].astype(np.float32) * alpha + float(matte) * (1.0 - alpha)),
-                    0, 255,
-                ).astype(np.uint8)
-            else:
-                bgr = bgra[:, :, :3]
-            if pad_w or pad_h:
-                bgr = cv2.copyMakeBorder(
-                    bgr, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=(matte, matte, matte)
-                )
-            proc.stdin.write(bgr.tobytes())
-        proc.stdin.close()
-        stderr = proc.stderr.read().decode("utf-8", errors="replace")
-        code = proc.wait()
-        if code != 0:
-            raise RuntimeError(f"preview encoding failed (exit {code}): {stderr.strip()}")
-    finally:
-        if proc.stdin and not proc.stdin.closed:
-            proc.stdin.close()
-        if proc.stderr and not proc.stderr.closed:
-            proc.stderr.close()
+    def __init__(self, width, height, has_alpha, matte, fps, out_path):
+        self.pad_w = width % 2
+        self.pad_h = height % 2
+        self.has_alpha = has_alpha
+        self.matte = matte
+        enc_w = width + self.pad_w
+        enc_h = height + self.pad_h
+        ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-v", "error",
+            "-f", "rawvideo",
+            "-pix_fmt", "bgr24",
+            "-s", f"{enc_w}x{enc_h}",
+            "-r", f"{fps:.6f}",
+            "-i", "-",
+            "-an",
+            "-c:v", "libx264",
+            "-pix_fmt", "yuv420p",
+            "-crf", "20",
+            "-preset", "fast",
+            "-threads", "1",
+            "-fflags", "+bitexact",
+            "-flags:v", "+bitexact",
+            "-movflags", "+faststart",
+            "-metadata", "creation_time=1970-01-01T00:00:00Z",
+            out_path,
+        ]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    def write(self, bgra):
+        matte = self.matte
+        if self.has_alpha:
+            alpha = bgra[:, :, 3:4].astype(np.float32) / 255.0
+            bgr = np.clip(
+                np.round(bgra[:, :, :3].astype(np.float32) * alpha + float(matte) * (1.0 - alpha)),
+                0, 255,
+            ).astype(np.uint8)
+        else:
+            bgr = bgra[:, :, :3]
+        if self.pad_w or self.pad_h:
+            bgr = cv2.copyMakeBorder(
+                bgr, 0, self.pad_h, 0, self.pad_w, cv2.BORDER_CONSTANT, value=(matte, matte, matte)
+            )
+        self.proc.stdin.write(bgr.tobytes())
+
+    def close(self):
+        """Finish encoding and raise if ffmpeg failed."""
+        proc = self.proc
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+            stderr = proc.stderr.read().decode("utf-8", errors="replace")
+            code = proc.wait()
+            if code != 0:
+                raise RuntimeError(f"preview encoding failed (exit {code}): {stderr.strip()}")
+        finally:
+            self.abort()
+
+    def abort(self):
+        proc = self.proc
+        for pipe in (proc.stdin, proc.stderr):
+            if pipe and not pipe.closed:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 def interpolate(archive_path, settings, out_dir):
@@ -569,8 +722,15 @@ def interpolate(archive_path, settings, out_dir):
         raise ValueError("fps must be between 1.0 and 60.0")
 
     schedule = easing_values(inbetweens, easing, custom_bezier)
-    named_keys, has_alpha = load_keyframes(archive_path)
-    key_count = len(named_keys)
+    with KeyframeArchive(archive_path) as keys:
+        return _interpolate_stream(keys, schedule, inbetweens, easing, custom_bezier, quality,
+                                   include_keys, loop, fps, out_dir)
+
+
+def _interpolate_stream(keys, schedule, inbetweens, easing, custom_bezier, quality,
+                        include_keys, loop, fps, out_dir):
+    key_count = len(keys)
+    names = keys.names
     pair_indices = [(i, i + 1) for i in range(key_count - 1)]
     if loop:
         pair_indices.append((key_count - 1, 0))
@@ -582,130 +742,25 @@ def interpolate(archive_path, settings, out_dir):
             "reduce 'inbetweens' or split the keyframes into shorter batches",
         )
 
-    height, width = named_keys[0][1].shape[:2]
-    frames_only = [f for _, f in named_keys]
-    matte = _choose_matte_value(frames_only) if has_alpha else 255
-    grays = [_to_flow_gray(f, matte) for f in frames_only]
-    premuls = [_premultiply(f) for f in frames_only]
-
-    warnings = []
-    for idx, (fname, bgra) in enumerate(named_keys):
-        if int(bgra[:, :, 3].max()) == 0:
-            warnings.append(f"Keyframe {idx + 1} ({fname}) is completely transparent with no visible pixels.")
-
-    output_frames = []
-    frame_entries = []
-    pair_reports = []
-
-    def add_frame(bgra, kind, source_keys, u_val, t_val, confidence):
-        frame_no = len(output_frames) + 1
-        fname = f"frame_{frame_no:04d}.png"
-        output_frames.append((fname, bgra))
-        frame_entries.append({
-            "index": frame_no,
-            "filename": fname,
-            "kind": kind,
-            "time_sec": round((frame_no - 1) / fps, 4),
-            "source_keys": source_keys,
-            "u": round(float(u_val), 4),
-            "t": round(float(t_val), 4),
-            "confidence": round(float(confidence), 4),
-        })
-
-    for pair_idx, (i0, i1) in enumerate(pair_indices):
-        if include_keys and pair_idx == 0:
-            add_frame(frames_only[i0], "key", [i0 + 1], 0.0, 0.0, 1.0)
-
-        identical = np.array_equal(frames_only[i0], frames_only[i1])
-        if identical:
-            stats = {
-                "mean_motion_px": 0.0,
-                "p95_motion_px": 0.0,
-                "max_motion_px": 0.0,
-                "motion_ratio": 0.0,
-                "consistency_score": 1.0,
-                "photometric_score": 1.0,
-                "confidence": 1.0,
-            }
-            for u_val, t_val in schedule:
-                add_frame(frames_only[i0].copy(), "inbetween", [i0 + 1, i1 + 1], u_val, t_val, 1.0)
-        else:
-            if has_alpha:
-                mask0 = frames_only[i0][:, :, 3] > 16
-                mask1 = frames_only[i1][:, :, 3] > 16
-            else:
-                diff_mask = np.abs(grays[i0].astype(np.int16) - grays[i1].astype(np.int16)) > 4
-                mask0 = diff_mask
-                mask1 = diff_mask
-            flow_fwd, flow_bwd, rel_fwd, rel_bwd, stats = _compute_bidirectional_flow(
-                grays[i0], grays[i1], frames_only[i0], frames_only[i1],
-                has_alpha, matte, quality, mask0, mask1,
-            )
-            for u_val, t_val in schedule:
-                synth = _synthesize_frame(
-                    premuls[i0], premuls[i1], flow_fwd, flow_bwd, rel_fwd, rel_bwd, t_val, has_alpha=has_alpha
-                )
-                add_frame(synth, "inbetween", [i0 + 1, i1 + 1], u_val, t_val, stats["confidence"])
-
-        pair_warnings = []
-        if stats["motion_ratio"] > 0.18 or stats["p95_motion_px"] > 0.20 * min(width, height):
-            msg = (
-                f"Large motion between key {i0 + 1} ({named_keys[i0][0]}) and key {i1 + 1} ({named_keys[i1][0]}): "
-                f"p95 displacement is {stats['p95_motion_px']:.1f}px ({stats['motion_ratio'] * 100:.1f}% of frame). "
-                "Add a breakdown key drawing between them for cleaner in-betweens."
-            )
-            pair_warnings.append(msg)
-            warnings.append(msg)
-        if stats["confidence"] < 0.55:
-            msg = (
-                f"Low flow confidence ({stats['confidence']:.2f}) between key {i0 + 1} ({named_keys[i0][0]}) "
-                f"and key {i1 + 1} ({named_keys[i1][0]}). Consider adding an intermediate key drawing or using quality='accurate'."
-            )
-            pair_warnings.append(msg)
-            warnings.append(msg)
-
-        pair_reports.append({
-            "from_key": i0 + 1,
-            "to_key": i1 + 1,
-            "from_file": named_keys[i0][0],
-            "to_file": named_keys[i1][0],
-            **stats,
-            "warnings": pair_warnings,
-        })
-
-        if include_keys and not (loop and pair_idx == len(pair_indices) - 1):
-            add_frame(frames_only[i1], "key", [i1 + 1], 1.0, 1.0, 1.0)
-
-    overall_conf = round(
-        sum(p["confidence"] for p in pair_reports) / max(1, len(pair_reports)), 4
-    )
-    report = {
-        "keyframe_count": key_count,
-        "inbetweens_per_pair": inbetweens,
-        "output_frame_count": len(output_frames),
-        "width": width,
-        "height": height,
-        "has_alpha": has_alpha,
-        "easing": easing,
-        "custom_bezier": custom_bezier if easing == "custom" else None,
-        "quality": quality,
-        "include_keys": include_keys,
-        "loop": loop,
-        "fps": fps,
-        "overall_confidence": overall_conf,
-        "pairs": pair_reports,
-        "frames": frame_entries,
-        "warnings": warnings,
-    }
-
-    report_json = json.dumps(report, indent=2) + "\n"
-    report_path = os.path.join(out_dir, "report.json")
-    with open(report_path, "w", encoding="utf-8") as handle:
-        handle.write(report_json)
+    # First pass: validate every key and learn the sequence-wide facts, decoding one key at a time.
+    width, height, has_alpha, matte, warnings = keys.inspect()
 
     zip_path = os.path.join(out_dir, "frames.zip")
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-        for fname, bgra in output_frames:
+    preview_path = os.path.join(out_dir, "preview.mp4")
+    frame_entries = []
+    pair_reports = []
+    written = 0
+
+    zout = zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED)
+    preview = None
+    try:
+        preview = _PreviewWriter(width, height, has_alpha, matte, fps, preview_path)
+
+        def add_frame(bgra, kind, source_keys, u_val, t_val, confidence):
+            """Hand one finished frame straight to the ZIP archive and the preview encoder."""
+            nonlocal written
+            frame_no = written + 1
+            fname = f"frame_{frame_no:04d}.png"
             encode_img = bgra if has_alpha else bgra[:, :, :3]
             ok, encoded = cv2.imencode(".png", encode_img)
             if not ok:
@@ -713,12 +768,138 @@ def interpolate(archive_path, settings, out_dir):
             zinfo = zipfile.ZipInfo(fname, date_time=ZIP_FIXED_TIME)
             zinfo.compress_type = zipfile.ZIP_DEFLATED
             zout.writestr(zinfo, encoded.tobytes())
+            preview.write(bgra)
+            written = frame_no
+            frame_entries.append({
+                "index": frame_no,
+                "filename": fname,
+                "kind": kind,
+                "time_sec": round((frame_no - 1) / fps, 4),
+                "source_keys": source_keys,
+                "u": round(float(u_val), 4),
+                "t": round(float(t_val), 4),
+                "confidence": round(float(confidence), 4),
+            })
+
+        # Second pass: one keyframe pair at a time, keeping only that pair's two keys.
+        held = {}  # key index -> (bgra, gray, premultiplied), at most the current pair
+
+        def key(index):
+            if index not in held:
+                bgra = keys.decode(index)
+                held[index] = (bgra, _to_flow_gray(bgra, matte), _premultiply(bgra))
+            return held[index]
+
+        for pair_idx, (i0, i1) in enumerate(pair_indices):
+            for stale in [k for k in held if k not in (i0, i1)]:
+                del held[stale]
+            bgra0, gray0, premul0 = key(i0)
+            bgra1, gray1, premul1 = key(i1)
+
+            if include_keys and pair_idx == 0:
+                add_frame(bgra0, "key", [i0 + 1], 0.0, 0.0, 1.0)
+
+            identical = np.array_equal(bgra0, bgra1)
+            if identical:
+                stats = {
+                    "mean_motion_px": 0.0,
+                    "p95_motion_px": 0.0,
+                    "max_motion_px": 0.0,
+                    "motion_ratio": 0.0,
+                    "consistency_score": 1.0,
+                    "photometric_score": 1.0,
+                    "confidence": 1.0,
+                }
+                for u_val, t_val in schedule:
+                    add_frame(bgra0.copy(), "inbetween", [i0 + 1, i1 + 1], u_val, t_val, 1.0)
+            else:
+                if has_alpha:
+                    mask0 = bgra0[:, :, 3] > 16
+                    mask1 = bgra1[:, :, 3] > 16
+                else:
+                    diff_mask = np.abs(gray0.astype(np.int16) - gray1.astype(np.int16)) > 4
+                    mask0 = diff_mask
+                    mask1 = diff_mask
+                flow_fwd, flow_bwd, rel_fwd, rel_bwd, stats = _compute_bidirectional_flow(
+                    gray0, gray1, bgra0, bgra1,
+                    has_alpha, matte, quality, mask0, mask1,
+                )
+                for u_val, t_val in schedule:
+                    synth = _synthesize_frame(
+                        premul0, premul1, flow_fwd, flow_bwd, rel_fwd, rel_bwd, t_val, has_alpha=has_alpha
+                    )
+                    add_frame(synth, "inbetween", [i0 + 1, i1 + 1], u_val, t_val, stats["confidence"])
+                del flow_fwd, flow_bwd, rel_fwd, rel_bwd
+
+            pair_warnings = []
+            if stats["motion_ratio"] > 0.18 or stats["p95_motion_px"] > 0.20 * min(width, height):
+                msg = (
+                    f"Large motion between key {i0 + 1} ({names[i0]}) and key {i1 + 1} ({names[i1]}): "
+                    f"p95 displacement is {stats['p95_motion_px']:.1f}px ({stats['motion_ratio'] * 100:.1f}% of frame). "
+                    "Add a breakdown key drawing between them for cleaner in-betweens."
+                )
+                pair_warnings.append(msg)
+                warnings.append(msg)
+            if stats["confidence"] < 0.55:
+                msg = (
+                    f"Low flow confidence ({stats['confidence']:.2f}) between key {i0 + 1} ({names[i0]}) "
+                    f"and key {i1 + 1} ({names[i1]}). Consider adding an intermediate key drawing or using quality='accurate'."
+                )
+                pair_warnings.append(msg)
+                warnings.append(msg)
+
+            pair_reports.append({
+                "from_key": i0 + 1,
+                "to_key": i1 + 1,
+                "from_file": names[i0],
+                "to_file": names[i1],
+                **stats,
+                "warnings": pair_warnings,
+            })
+
+            if include_keys and not (loop and pair_idx == len(pair_indices) - 1):
+                add_frame(bgra1, "key", [i1 + 1], 1.0, 1.0, 1.0)
+
+        held.clear()
+        preview.close()
+        preview = None
+
+        overall_conf = round(
+            sum(p["confidence"] for p in pair_reports) / max(1, len(pair_reports)), 4
+        )
+        report = {
+            "keyframe_count": key_count,
+            "inbetweens_per_pair": inbetweens,
+            "output_frame_count": written,
+            "width": width,
+            "height": height,
+            "has_alpha": has_alpha,
+            "easing": easing,
+            "custom_bezier": custom_bezier if easing == "custom" else None,
+            "quality": quality,
+            "include_keys": include_keys,
+            "loop": loop,
+            "fps": fps,
+            "overall_confidence": overall_conf,
+            "pairs": pair_reports,
+            "frames": frame_entries,
+            "warnings": warnings,
+        }
+
+        report_json = json.dumps(report, indent=2) + "\n"
+        report_path = os.path.join(out_dir, "report.json")
+        with open(report_path, "w", encoding="utf-8") as handle:
+            handle.write(report_json)
+
         rinfo = zipfile.ZipInfo("report.json", date_time=ZIP_FIXED_TIME)
         rinfo.compress_type = zipfile.ZIP_DEFLATED
         zout.writestr(rinfo, report_json.encode("utf-8"))
-
-    preview_path = os.path.join(out_dir, "preview.mp4")
-    _write_preview_mp4([img for _, img in output_frames], has_alpha, matte, fps, preview_path)
+    except BaseException:
+        if preview is not None:
+            preview.abort()
+        raise
+    finally:
+        zout.close()
 
     return {
         "frames": {"path": zip_path, "format": "zip"},

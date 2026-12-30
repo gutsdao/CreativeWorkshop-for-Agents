@@ -1719,6 +1719,77 @@ class KeyframeInterpolate(unittest.TestCase):
         self.assertEqual(self._invoke(valid, easing="custom", custom_bezier="0.2,1.5,0.5,0.5")["code"], "input.invalid")
         self.assertEqual(self._invoke(valid, easing="custom", custom_bezier="a,b,c,d")["code"], "input.invalid")
 
+    def test_memory_stays_flat_for_long_sequences(self):
+        # Identical 640x360 keys, default settings: peak memory must not grow with the key count.
+        child = (
+            "import sys, json, resource\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import inbetween\n"
+            "inbetween.interpolate(sys.argv[2], {}, sys.argv[3])\n"
+            "peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
+            "peak = peak if sys.platform == 'darwin' else peak * 1024\n"
+            "print(json.dumps({'peak': peak}))\n"
+        )
+        if sys.platform == "win32":
+            child = (
+                "import sys, json, ctypes\n"
+                "from ctypes import wintypes\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import inbetween\n"
+                "inbetween.interpolate(sys.argv[2], {}, sys.argv[3])\n"
+                "class PMC(ctypes.Structure):\n"
+                "    _fields_ = [('cb', wintypes.DWORD), ('PageFaultCount', wintypes.DWORD),\n"
+                "               ('PeakWorkingSetSize', ctypes.c_size_t), ('WorkingSetSize', ctypes.c_size_t),\n"
+                "               ('a', ctypes.c_size_t), ('b', ctypes.c_size_t), ('c', ctypes.c_size_t),\n"
+                "               ('d', ctypes.c_size_t), ('e', ctypes.c_size_t), ('f', ctypes.c_size_t)]\n"
+                "pmc = PMC(); pmc.cb = ctypes.sizeof(PMC)\n"
+                "ctypes.windll.kernel32.GetCurrentProcess.restype = wintypes.HANDLE\n"
+                "ok = ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.windll.kernel32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb)\n"
+                "print(json.dumps({'peak': pmc.PeakWorkingSetSize if ok else 0}))\n"
+            )
+        solid = np.full((360, 640, 3), (90, 140, 200), np.uint8)
+
+        def peak_for(count):
+            zpath = self._pack_zip(f"mem_{count}.zip", [(f"key_{i + 1:03d}.png", solid) for i in range(count)])
+            out = tempfile.mkdtemp(dir=self.dir)
+            proc = subprocess.run(
+                [sys.executable, "-c", child, os.path.dirname(ADAPTER), zpath, out],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertTrue(os.path.isfile(os.path.join(out, "frames.zip")))
+            return json.loads(proc.stdout.strip().splitlines()[-1])["peak"]
+
+        peak_small = peak_for(2)
+        peak_long = peak_for(50)
+        if not peak_small or not peak_long:
+            self.skipTest("peak memory is not measurable on this platform")
+        mib = 1024 * 1024
+        # Before streaming, 50 keys peaked around 418 MiB versus 72 MiB for 2 keys.
+        self.assertLess(
+            peak_long, peak_small + 64 * mib,
+            f"peak memory grew with the sequence: {peak_small / mib:.0f} MiB for 2 keys, "
+            f"{peak_long / mib:.0f} MiB for 50 keys",
+        )
+
+    def test_total_decoded_size_is_checked_from_headers(self):
+        import struct
+        import zipfile
+        import zlib
+
+        def png_header_only(width, height):
+            ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+            chunk = b"IHDR" + ihdr
+            return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", len(ihdr)) + chunk + struct.pack(">I", zlib.crc32(chunk))
+
+        # 40 headers of 4000x4000 declare about 2.4 GiB of decoded pixels; none of them is a decodable image.
+        path = os.path.join(self.dir, "huge_total.zip")
+        with zipfile.ZipFile(path, "w") as zf:
+            for i in range(40):
+                zf.writestr(f"key_{i + 1:03d}.png", png_header_only(4000, 4000))
+        err = self._invoke(path)
+        self.assertEqual(err["code"], "input.unsuitable")
+        self.assertIn("decode to about", err["message"])
+
 
 if __name__ == "__main__":
     unittest.main()
