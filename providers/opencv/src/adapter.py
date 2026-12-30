@@ -184,6 +184,22 @@ def remove_object(path, settings, out_dir):
                             "take a still with video.frames.thumbnail and read two corners of the box from it") from exc
 
 
+def repair_frames(path, settings, out_dir):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import repair
+    import surface
+    try:
+        return repair.repair(path, settings, out_dir)
+    except surface.DecodeError as exc:
+        raise ProviderError("input.unreadable", str(exc), "check the source video or export it again") from exc
+    except repair.Unsuitable as exc:
+        raise ProviderError("input.unsuitable", str(exc),
+                            "list fewer frames, raise 'max_gap', or clean the video up with video.restore.clean-up first") from exc
+    except ValueError as exc:
+        raise ProviderError("input.invalid", str(exc), "check 'find' and 'times', or trim the video") from exc
+
+
 def stitch_panorama(path, settings, out_dir, following):
     if os.path.dirname(__file__) not in sys.path:
         sys.path.insert(0, os.path.dirname(__file__))
@@ -240,6 +256,35 @@ def add_motion_blur(path, settings, out_dir):
         return {"video": motion_blur.add(path, settings, out_dir)}
     except surface.DecodeError as exc:
         raise ProviderError("input.unreadable", str(exc), "check the source video or export it again") from exc
+
+
+def lens_look(path, settings, out_dir):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import lens_look as look
+    import surface
+    try:
+        return {"video": look.apply(path, settings, out_dir)}
+    except surface.DecodeError as exc:
+        raise ProviderError("input.unreadable", str(exc), "check the source video or export it again") from exc
+    except look.BadColor as exc:
+        raise ProviderError("input.invalid", str(exc), "give six hex digits, such as #4D8DFF") from exc
+
+
+def lift_signature(path, settings, out_dir):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import photos
+    import signature
+    try:
+        return {"image": signature.lift(path, settings, out_dir)}
+    except photos.Unreadable as exc:
+        raise ProviderError("input.unreadable", str(exc), "check the path and the file") from exc
+    except signature.Unsuitable as exc:
+        raise ProviderError("input.unsuitable", str(exc),
+                            "photograph the paper from above in even light, filling most of the picture") from exc
+    except ValueError as exc:
+        raise ProviderError("input.invalid", str(exc), "check the settings and the size of the photo") from exc
 
 
 def join_continuation(path, settings, out_dir, following):
@@ -313,6 +358,23 @@ def twin_takes(path, settings, out_dir, second):
         raise ProviderError("input.unsuitable", str(exc), exc.fix) from exc
 
 
+def long_exposure_photo(path, settings, out_dir):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import long_exposure
+    import surface
+    try:
+        return {"image": long_exposure.expose(path, settings, out_dir)}
+    except surface.DecodeError as exc:
+        raise ProviderError("input.unreadable", str(exc), "check the source video or export it again") from exc
+    except long_exposure.Unsuitable as exc:
+        raise ProviderError("input.unsuitable", str(exc),
+                            "choose a part where the camera stays on one view with 'start' and 'end', or turn 'steady' "
+                            "off for a video from a tripod") from exc
+    except ValueError as exc:
+        raise ProviderError("input.invalid", str(exc), "give times in seconds within the length of the video") from exc
+
+
 def brighten_faces(path, settings, out_dir):
     if os.path.dirname(__file__) not in sys.path:
         sys.path.insert(0, os.path.dirname(__file__))
@@ -330,6 +392,32 @@ def brighten_faces(path, settings, out_dir):
                             "check the settings with: bin/cw describe image.adjust.brighten-faces") from exc
 
 
+def action_photo(path, settings, out_dir):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import action_photo as action
+    try:
+        return {"image": action.make(path, settings, out_dir)}
+    except action.Unreadable as exc:
+        raise ProviderError("input.unreadable", str(exc), "check the source video or export it again") from exc
+    except action.Unsuitable as exc:
+        raise ProviderError("input.unsuitable", str(exc),
+                            "film one moving subject with the camera on a tripod, or choose the action with 'start' "
+                            "and 'end' and adjust 'threshold'") from exc
+
+
+def stack_focus(path, settings, out_dir, following):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import focus
+    import photos
+    try:
+        return {"image": focus.stack([path, following, *photos.split_paths(settings.get("extra_images"))], settings, out_dir)}
+    except photos.Unreadable as exc:
+        raise ProviderError("input.unreadable", str(exc), "check the path and the file") from exc
+    except focus.Unsuitable as exc:
+        raise ProviderError("input.unsuitable", str(exc),
+                            "use photos of one view from one place that differ only in their focus") from exc
 
 
 def interpolate_keyframes(path, settings, out_dir):
@@ -348,20 +436,26 @@ def interpolate_keyframes(path, settings, out_dir):
 
 
 HANDLERS = {"animation.keyframe.interpolate": ("frames", interpolate_keyframes),
+            "image.background.signature": ("image", lift_signature),
+            "image.composite.focus-stack": ("image", stack_focus),
             "image.adjust.brighten-faces": ("image", brighten_faces),
             "image.composite.long-screenshot": ("image", long_screenshot),
             "image.composite.merge-exposures": ("image", merge_exposures),
             "image.composite.panorama": ("image", stitch_panorama),
             "video.analyze.global-motion": ("video", global_motion_report),
+            "video.frames.action-photo": ("video", action_photo),
             "video.analyze.track-faces": ("video", track_faces),
             "video.composite.replace-surface": ("video", replace_surface),
             "video.effects.motion-blur": ("video", add_motion_blur),
             "video.composite.twin-takes": ("video", twin_takes),
+            "video.frames.long-exposure": ("video", long_exposure_photo),
+            "video.effects.lens-look": ("video", lens_look),
             "video.generate.blocking": ("plan", preview),
             "video.restore.lock-background": ("video", lock_background),
             "video.restore.remove-object": ("video", remove_object),
             "video.restore.color-drift": ("video", correct_color_drift),
             "video.restore.texture-shimmer": ("video", reduce_texture_shimmer),
+            "video.restore.repair-frames": ("video", repair_frames),
             "video.timeline.join-continuation": ("video", join_continuation)}
 
 
