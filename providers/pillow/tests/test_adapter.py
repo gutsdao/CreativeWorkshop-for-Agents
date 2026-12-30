@@ -1432,6 +1432,41 @@ class Adapter(unittest.TestCase):
                 with self.subTest(numbers=numbers):
                     self.assertIn("not numbers", self.invoke("image.adjust.grayscale@1", path=saved(*numbers))["error"]["message"])
 
+    def test_sideways_uncompressed_tiffs_are_not_scrambled(self):
+        picture = Image.new("L", (300, 180), 255)
+        draw = ImageDraw.Draw(picture)
+        draw.ellipse((20, 20, 120, 160), fill=80)
+        draw.rectangle((160, 30, 280, 90), fill=0)
+        plain, packed = os.path.join(self.dir, "side.tif"), os.path.join(self.dir, "side-lzw.tif")
+
+        def made(capability, settings, path):
+            out = self.invoke(capability, settings, path)["result"]["outputs"]["image"]["path"]
+            image = _open_copy(out)
+            return image.size, image.convert("RGBA").tobytes()
+
+        for mode in ("L", "CMYK", "RGBA", "P"):
+            for turn in (5, 6, 7, 8):
+                picture.convert(mode).save(plain, tiffinfo={274: turn})
+                picture.convert(mode).save(packed, compression="tiff_lzw", tiffinfo={274: turn})
+                for capability, settings in (("image.geometry.auto-orient@1", {}),
+                                             ("image.format.convert@1", {"format": "png", "quality": 90})):
+                    with self.subTest(mode=mode, turn=turn, capability=capability):
+                        got = made(capability, settings, plain)
+                        self.assertEqual(got[0], (180, 300))
+                        self.assertEqual(got, made(capability, settings, packed))
+        base = os.path.join(self.dir, "base.png")
+        Image.new("RGB", (180, 300), "white").save(base)
+        picture.save(plain, tiffinfo={274: 6})
+        picture.save(packed, compression="tiff_lzw", tiffinfo={274: 6})
+
+        def covered(overlay):
+            out = self.call({"method": "invoke", "params": {
+                "capability": "image.composite.overlay@1", "settings": {}, "output_dir": self.dir,
+                "inputs": {"image": {"path": base}, "overlay": {"path": overlay}}}})[0]
+            return _open_copy(out["result"]["outputs"]["image"]["path"]).tobytes()
+
+        self.assertEqual(covered(plain), covered(packed))
+
     def test_properties_describe_a_float_picture_as_it_is(self):
         path = os.path.join(self.dir, "depth.tif")
         for numbers in ((0, 0.25, 1), (0, 80.5, 1200), (0, float("nan"), 1)):
@@ -2308,6 +2343,343 @@ class Adapter(unittest.TestCase):
                 reply = self.invoke("image.filter.tilt-shift", bad)
                 self.assertIn("error", reply)
                 self.assertIn(fragment, reply["error"]["message"])
+    # ------------------------------------------------------------ image.restore.lens-correction
+
+    @staticmethod
+    def _lens_photo_radius(u, k1, k2):
+        """The photo radius d that the division model corrects to u = d / (1 - k1 d^2 - k2 d^4), or None."""
+        def corrected(d):
+            below = 1 - k1 * d * d - k2 * d ** 4
+            return d / below if below > 0.05 else float("inf")
+        if corrected(1.6) < u:
+            return None
+        low, high = 0.0, 1.6
+        for _ in range(50):
+            mid = (low + high) / 2
+            if corrected(mid) < u:
+                low = mid
+            else:
+                high = mid
+        return (low + high) / 2
+
+    def _lens_grid(self, name, k1=0.0, k2=0.0, size=(240, 180), rows=(30, 150), cols=(30, 210), ss=4):
+        """Dark straight lines as a lens with this distortion would photograph them, drawn smooth."""
+        width, height = size[0] * ss, size[1] * ss
+        cx, cy = width / 2, height / 2
+        half_diagonal = (cx * cx + cy * cy) ** 0.5
+        im = Image.new("L", (width, height), 235)
+        draw = ImageDraw.Draw(im)
+
+        def photo(x, y):
+            dx, dy = x - cx, y - cy
+            u = (dx * dx + dy * dy) ** 0.5 / half_diagonal
+            d = self._lens_photo_radius(u, k1, k2) if u else 0.0
+            if d is None:
+                return None
+            f = d / u if u else 1.0
+            return (cx + dx * f, cy + dy * f)
+
+        def polyline(points):
+            run = [p for p in points if p is not None]
+            draw.line(run, fill=20, width=2 * ss)
+
+        for y in rows:
+            polyline([photo(x, (y + 0.5) * ss) for x in range(-width, 2 * width, 2)])
+        for x in cols:
+            polyline([photo((x + 0.5) * ss, y) for y in range(-height, 2 * height, 2)])
+        path = os.path.join(self.dir, name)
+        im.resize(size, Image.Resampling.LANCZOS).convert("RGB").save(path)
+        return path
+
+    @staticmethod
+    def _line_row(image, x, around, reach=12):
+        """Where a dark horizontal line crosses column x, to a fraction of a pixel."""
+        gray = image.convert("L")
+        total = weight = 0.0
+        for y in range(around - reach, around + reach + 1):
+            dark = max(0, 235 - gray.getpixel((x, y)))
+            total += dark * y
+            weight += dark
+        return total / weight
+
+    @staticmethod
+    def _line_col(image, y, around, reach=12):
+        gray = image.convert("L")
+        total = weight = 0.0
+        for x in range(around - reach, around + reach + 1):
+            dark = max(0, 235 - gray.getpixel((x, y)))
+            total += dark * x
+            weight += dark
+        return total / weight
+
+    def _lens(self, settings, path):
+        reply = self.invoke("image.restore.lens-correction", settings, path)
+        self.assertIn("result", reply, reply)
+        return _open_copy(reply["result"]["outputs"]["image"]["path"])
+
+    def _assert_lines_straight(self, image, tolerance=0.5):
+        if image.mode == "RGBA":                     # judge empty edges as paper, not as dark ink
+            paper = Image.new("RGBA", image.size, (235, 235, 235, 255))
+            paper.alpha_composite(image)
+            image = paper.convert("RGB")
+        for x in range(45, 196, 10):
+            self.assertAlmostEqual(self._line_row(image, x, 30), 30, delta=tolerance, msg=f"top line at x={x}")
+            self.assertAlmostEqual(self._line_row(image, x, 150), 150, delta=tolerance, msg=f"bottom line at x={x}")
+        for y in range(45, 136, 10):
+            self.assertAlmostEqual(self._line_col(image, y, 30), 30, delta=tolerance, msg=f"left line at y={y}")
+            self.assertAlmostEqual(self._line_col(image, y, 210), 210, delta=tolerance, msg=f"right line at y={y}")
+
+    def _bend(self, image):
+        """How far the top line strays from straight between the middle and the sides."""
+        return max(abs(self._line_row(image, x, 30) - self._line_row(image, 120, 30)) for x in (45, 195))
+
+    def test_lens_correction_straightens_barrel_distortion(self):
+        path = self._lens_grid("barrel.png", k1=0.3)
+        self.assertGreater(self._bend(_open_copy(path)), 3)          # the photo really bulges
+        out = self._lens({"distortion": 0.3, "fit": "none"}, path)
+        self.assertEqual((out.size, out.mode), ((240, 180), "RGB"))
+        self._assert_lines_straight(out)
+
+    def test_lens_correction_straightens_pincushion_distortion(self):
+        path = self._lens_grid("pincushion.png", k1=-0.25)
+        self.assertGreater(self._bend(_open_copy(path)), 3)
+        out = self._lens({"distortion": -0.25, "fit": "none"}, path)
+        self._assert_lines_straight(out)
+
+    def test_lens_correction_straightens_wavy_corner_distortion(self):
+        path = self._lens_grid("moustache.png", k1=0.2, k2=-0.15)
+        out = self._lens({"distortion": 0.2, "edge_distortion": -0.15, "fit": "none"}, path)
+        self._assert_lines_straight(out)
+        # The edge setting alone is not enough: it really adds its own correction.
+        rough = self._lens({"distortion": 0.2, "fit": "none"}, path)
+        self.assertGreater(abs(self._line_row(rough, 45, 30) - 30), 0.75)
+
+    def test_lens_correction_fill_leaves_no_empty_edges(self):
+        for name, k1 in (("fill_barrel.png", 0.4), ("fill_pin.png", -0.3)):
+            with self.subTest(distortion=k1):
+                path = os.path.join(self.dir, name)
+                Image.new("RGBA", (200, 120), (200, 180, 90, 255)).save(path)
+                out = self._lens({"distortion": k1, "fit": "fill"}, path)
+                self.assertEqual((out.size, out.mode), ((200, 120), "RGBA"))
+                self.assertEqual(out.getchannel("A").getextrema(), (255, 255))
+                plain = os.path.join(self.dir, "rgb_" + name)
+                Image.new("RGB", (200, 120), (200, 180, 90)).save(plain)
+                rgb = self._lens({"distortion": k1}, plain)
+                self.assertEqual(rgb.mode, "RGB")
+                edge = [rgb.getpixel((x, y)) for x in range(200) for y in (0, 119)]
+                edge += [rgb.getpixel((x, y)) for y in range(120) for x in (0, 199)]
+                self.assertTrue(all(abs(p[0] - 200) <= 2 for p in edge), "no black corners or sides")
+
+    def test_lens_correction_fill_covers_widescreen_corners(self):
+        path = os.path.join(self.dir, "wide.png")
+        Image.new("RGB", (1920, 1080), "white").save(path)
+        out = self._lens({"distortion": -0.3, "fit": "fill"}, path)
+        self.assertEqual(out.size, (1920, 1080))
+        self.assertEqual(out.convert("RGBA").getchannel("A").getextrema(), (255, 255))
+        self.assertEqual(out.convert("RGB").getextrema(), ((255, 255),) * 3)
+
+    def test_lens_correction_fill_straightens_and_rescales_from_the_centre(self):
+        path = self._lens_grid("fill_lines.png", k1=0.3)
+        out = self._lens({"distortion": 0.3}, path)
+        # Shrunk to show as much as possible, so lines move towards the centre but stay straight.
+        top = [self._line_row(out, x, 32, reach=14) for x in range(60, 181, 20)]
+        self.assertLess(max(top) - min(top), 0.6)
+        self.assertGreater(top[3], 30.5)
+
+    def test_lens_correction_whole_keeps_the_corners_of_the_photo(self):
+        path = os.path.join(self.dir, "corners.png")
+        im = Image.new("RGB", (200, 150), (60, 120, 200))
+        for x, y in ((0, 0), (192, 0), (0, 142), (192, 142)):
+            im.paste((255, 0, 0), (x, y, x + 8, y + 8))
+        im.save(path)
+        out = self._lens({"distortion": 0.4, "fit": "whole"}, path)
+        self.assertEqual((out.size, out.mode), ((200, 150), "RGBA"))
+        for x, y in ((2, 2), (197, 2), (2, 147), (197, 147)):
+            self.assertGreater(out.getpixel((x, y))[0], 150, (x, y))          # the red corners are still there
+        self.assertEqual(out.getpixel((100, 0))[3], 0)                           # pulled-in sides are see-through
+        self.assertEqual(out.getpixel((0, 75))[3], 0)
+        self.assertEqual(out.getpixel((100, 75)), (60, 120, 200, 255))
+
+    def test_lens_correction_none_keeps_the_centre_and_marks_empty_edges(self):
+        path = self._lens_grid("none.png", k1=-0.3)
+        out = self._lens({"distortion": -0.3, "fit": "none"}, path)
+        self.assertEqual(out.mode, "RGBA")                   # pincushion leaves empty corners
+        self.assertEqual(out.getpixel((0, 0))[3], 0)
+        self.assertEqual(out.getpixel((120, 90))[3], 255)
+
+    def test_lens_correction_with_nothing_to_correct_is_unchanged(self):
+        rgba = os.path.join(self.dir, "same.png")
+        im = Image.new("RGBA", (64, 48))
+        rng = random.Random(7)
+        im.putdata([(rng.randrange(256), rng.randrange(256), rng.randrange(256), rng.randrange(256))
+                    for _ in range(64 * 48)])
+        im.save(rgba)
+        for path, mode in ((rgba, "RGBA"), (self._lens_grid("same_rgb.png"), "RGB")):
+            out = self._lens({}, path)
+            self.assertEqual(out.mode, mode)
+            self.assertEqual(out.tobytes(), _open_copy(path).tobytes())
+        for fit in ("fill", "whole", "none"):
+            zero = {"distortion": 0, "edge_distortion": 0, "red_fringe": 0, "blue_fringe": 0, "fit": fit}
+            out = self._lens(zero, rgba)
+            self.assertEqual(out.tobytes(), im.tobytes())
+
+    def test_lens_correction_samples_pixel_centres_without_a_shift(self):
+        path = os.path.join(self.dir, "noise.png")
+        rng = random.Random(3)
+        im = Image.new("RGB", (160, 120))
+        im.putdata([(rng.randrange(256), rng.randrange(256), rng.randrange(256)) for _ in range(160 * 120)])
+        im.save(path)
+        out = self._lens({"distortion": 0.0005, "fit": "none"}, path)
+        centre = ImageChops.difference(out.crop((50, 30, 110, 90)), im.crop((50, 30, 110, 90)))
+        self.assertLessEqual(max(high for _low, high in centre.getextrema()), 3)
+
+    def _fringe_squares(self, name, red, blue, size=(400, 300), ss=4):
+        width, height = size[0] * ss, size[1] * ss
+        cx, cy = width / 2, height / 2
+        layers = []
+        for scale in (1 + red / 100, 1.0, 1 + blue / 100):
+            layer = Image.new("L", (width, height), 20)
+            draw = ImageDraw.Draw(layer)
+            for x, y in ((340, 130), (20, 130), (180, 250), (180, 10)):
+                box = [(x * ss - cx) * scale + cx, (y * ss - cy) * scale + cy,
+                       ((x + 40) * ss - cx) * scale + cx, ((y + 40) * ss - cy) * scale + cy]
+                draw.rectangle(box, fill=235)
+            layers.append(layer.resize(size, Image.Resampling.LANCZOS))
+        path = os.path.join(self.dir, name)
+        Image.merge("RGB", layers).save(path)
+        return path
+
+    @staticmethod
+    def _rising_edge(band, y, x0, x1):
+        for x in range(x0, x1):
+            a, b = band.getpixel((x, y)), band.getpixel((x + 1, y))
+            if a < 128 <= b:
+                return x + (128 - a) / (b - a)
+        raise AssertionError("no edge")
+
+    def test_lens_correction_lines_up_colour_fringes(self):
+        path = self._fringe_squares("fringe.png", red=1.0, blue=-0.8)
+        before = _open_copy(path)
+        r, g, b = (self._rising_edge(before.getchannel(c), 150, 320, 360) for c in "RGB")
+        self.assertGreater(r - g, 1.0)
+        self.assertGreater(g - b, 0.8)
+        out = self._lens({"red_fringe": 1.0, "blue_fringe": -0.8}, path)
+        self.assertEqual((out.size, out.mode), ((400, 300), "RGB"))
+        for y, x0, x1 in ((150, 320, 360), ):
+            r, g, b = (self._rising_edge(out.getchannel(c), y, x0, x1) for c in "RGB")
+            self.assertAlmostEqual(r, g, delta=0.2)
+            self.assertAlmostEqual(b, g, delta=0.2)
+        # Edges of the frame stay filled, even where a colour layer reaches past the photo.
+        self.assertGreater(min(out.getpixel((399, 150))), 0)
+        # Left side as well: the fringes are symmetric around the centre.
+        left = [self._rising_edge(out.getchannel(c), 150, 0, 40) for c in "RGB"]
+        self.assertLess(max(left) - min(left), 0.4)
+
+    def test_lens_correction_fixes_shape_and_fringes_together(self):
+        path = self._lens_grid("both.png", k1=0.25)
+        fringed = _open_copy(path)
+        r, g, b = fringed.split()
+        r = r.transform(r.size, Image.Transform.AFFINE, (1 / 1.006, 0, 120 * (1 - 1 / 1.006), 0, 1 / 1.006,
+                                                        90 * (1 - 1 / 1.006)), Image.Resampling.BICUBIC)
+        Image.merge("RGB", (r, g, b)).save(path)
+        out = self._lens({"distortion": 0.25, "red_fringe": 0.6, "fit": "none"}, path)
+        for x in range(45, 196, 30):
+            red = self._line_row(out.getchannel("R"), x, 30)
+            green = self._line_row(out.getchannel("G"), x, 30)
+            self.assertAlmostEqual(red, green, delta=0.3)
+            self.assertAlmostEqual(green, 30, delta=0.5)
+
+    def test_lens_correction_keeps_transparency_without_hidden_colour_bleeding(self):
+        path = os.path.join(self.dir, "cutout.png")
+        im = Image.new("RGBA", (160, 120), (255, 0, 0, 0))          # hidden red under clear pixels
+        draw = ImageDraw.Draw(im)
+        draw.ellipse((30, 20, 130, 100), fill=(0, 80, 255, 255))
+        im.save(path)
+        out = self._lens({"distortion": 0.3, "red_fringe": 0.5, "fit": "none"}, path)
+        self.assertEqual(out.mode, "RGBA")
+        alpha = out.getchannel("A")
+        self.assertEqual(alpha.getpixel((80, 60)), 255)
+        self.assertEqual(alpha.getpixel((2, 2)), 0)
+        self.assertTrue(any(0 < a < 255 for a in alpha.tobytes()), "soft edges survive")
+        pixels = out.tobytes()
+        for i in range(0, len(pixels), 4):
+            if pixels[i + 3] >= 32:
+                self.assertLess(pixels[i], 24)
+
+    def test_lens_correction_handles_other_picture_modes(self):
+        cases = (("L", 128, "L"), ("LA", (128, 200), "LA"), ("P", None, "RGB"), ("CMYK", (0, 80, 160, 0), "RGB"),
+                 ("1", 1, "L"))
+        for mode, colour, wanted in cases:
+            with self.subTest(mode=mode):
+                path = os.path.join(self.dir, f"mode_{mode}.{'tif' if mode == 'CMYK' else 'png'}")
+                if mode == "P":
+                    im = Image.new("RGB", (80, 60), (20, 160, 90)).convert("P", palette=Image.Palette.ADAPTIVE)
+                else:
+                    im = Image.new(mode, (80, 60), colour)
+                im.save(path)
+                out = self._lens({"distortion": 0.2, "red_fringe": 0.4}, path)
+                self.assertEqual((out.size, out.mode), ((80, 60), wanted))
+
+    def test_lens_correction_handles_16_bit_gray(self):
+        path = os.path.join(self.dir, "deep.png")
+        Image.new("I;16", (80, 60), 40000).save(path)
+        out = self._lens({"distortion": -0.2}, path)
+        self.assertEqual(out.size, (80, 60))
+        self.assertAlmostEqual(out.convert("L").getpixel((40, 30)), round(40000 / 65535 * 255), delta=2)
+
+    def test_lens_correction_turns_the_photo_upright_first(self):
+        path = os.path.join(self.dir, "turned.jpg")
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.new("RGB", (90, 60), (200, 120, 40)).save(path, exif=exif, quality=95)
+        out = self._lens({"distortion": 0.1}, path)
+        self.assertEqual(out.size, (60, 90))
+
+    def test_lens_correction_keeps_the_colour_profile(self):
+        path = os.path.join(self.dir, "profiled.png")
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        Image.new("RGB", (80, 60), (180, 90, 40)).save(path, icc_profile=profile)
+        out = self._lens({"distortion": 0.15}, path)
+        self.assertEqual(out.info.get("icc_profile"), profile)
+
+    def test_lens_correction_refuses_animations(self):
+        path = os.path.join(self.dir, "anim.gif")
+        frames = [Image.new("RGB", (40, 30), c) for c in ("red", "blue")]
+        frames[0].save(path, save_all=True, append_images=frames[1:], duration=100, loop=0)
+        reply = self.invoke("image.restore.lens-correction", {"distortion": 0.1}, path)
+        self.assertIn("error", reply)
+        self.assertIn("single-frame", reply["error"]["message"])
+
+    def test_lens_correction_refuses_settings_out_of_range(self):
+        path = self._lens_grid("bad.png")
+        for settings, fragment in (({"distortion": 0.6}, "distortion must be between -0.5 and 0.5"),
+                                   ({"edge_distortion": -0.7}, "edge_distortion must be between"),
+                                   ({"red_fringe": 2.5}, "red_fringe must be between -2 and 2"),
+                                   ({"blue_fringe": float("nan")}, "blue_fringe must be between"),
+                                   ({"fit": "sideways"}, "fit must be one of fill, whole, none"),
+                                   ({"distortion": 0.5, "edge_distortion": 0.5}, "too strong"),
+                                   ({"distortion": -0.5, "edge_distortion": -0.5}, "too strong")):
+            with self.subTest(settings=settings):
+                reply = self.invoke("image.restore.lens-correction", settings, path)
+                self.assertIn("error", reply)
+                self.assertIn(fragment, reply["error"]["message"])
+
+    def test_lens_correction_is_repeatable(self):
+        path = self._lens_grid("again.png", k1=0.2)
+        settings = {"distortion": 0.2, "edge_distortion": 0.05, "red_fringe": 0.3, "blue_fringe": -0.2, "fit": "whole"}
+        self.assertEqual(self._lens(settings, path).tobytes(), self._lens(settings, path).tobytes())
+
+    def test_lens_correction_handles_tiny_and_strong_pictures(self):
+        tiny = os.path.join(self.dir, "tiny.png")
+        Image.new("RGB", (1, 1), (10, 200, 30)).save(tiny)
+        self.assertEqual(self._lens({"distortion": 0.5, "red_fringe": 2}, tiny).size, (1, 1))
+        strip = os.path.join(self.dir, "strip.png")
+        Image.new("RGB", (300, 3), (10, 200, 30)).save(strip)
+        for fit in ("fill", "whole", "none"):
+            self.assertEqual(self._lens({"distortion": -0.5, "fit": fit}, strip).size, (300, 3))
+        out = self._lens({"distortion": 0.5}, self._lens_grid("strong.png", k1=0.5))
+        self.assertEqual(out.getchannel("G").getextrema()[0] < 100, True)
+
 
 if __name__ == "__main__":
     unittest.main()
