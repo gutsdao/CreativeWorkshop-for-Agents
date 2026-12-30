@@ -2048,6 +2048,17 @@ def pdf_compare(inp, s, out_dir, revised):
     return {"document": {"path": out, "format": "pdf", "props": props}}
 
 
+def pdf_compare_text(inp, s, out_dir, revised):
+    with fitz.open(inp) as original, fitz.open(revised) as updated:
+        for document in (original, updated):
+            _require_unlocked(document)
+            if not document.is_pdf:
+                raise ValueError("both inputs must be PDFs")
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
+        import text_compare
+        return text_compare.write(original, updated, s, out_dir)
+
+
 def _print_boxes(page, obj, min_bleed, issues):
     """Compare boxes in unrotated PDF coordinates, then size the finished sheet."""
     unit = mupdf.pdf_dict_gets(obj, "UserUnit")
@@ -2184,6 +2195,7 @@ HANDLERS = {
     "document.pdf.mail-merge": pdf_mail_merge,
     "document.pdf.compress": pdf_compress,
     "document.pdf.compare": pdf_compare,
+    "document.compare.text": pdf_compare_text,
     "document.pdf.preflight": pdf_preflight,
     "document.pdf.booklet": pdf_booklet,
     "document.pdf.impose": pdf_impose,
@@ -2206,8 +2218,8 @@ def invoke(params):
             params.get("settings") or {}, params["output_dir"]]
     if cap in ("document.pdf.fill-form", "document.pdf.mail-merge"):
         args.append(inputs["data"]["path"])
-    elif cap in ("document.pdf.compare", "document.pdf.interleave"):
-        port = "revised" if cap == "document.pdf.compare" else "backs"
+    elif cap in ("document.pdf.compare", "document.compare.text", "document.pdf.interleave"):
+        port = "backs" if cap == "document.pdf.interleave" else "revised"
         if not inputs.get(port, {}).get("path"):
             raise ValueError(f"supply a second PDF as {port}")
         args.append(inputs[port]["path"])
