@@ -856,7 +856,17 @@ def video_analyze_compare_quality(inp, s, out_dir):
         log = _run(["-xerror", "-i", video, "-i", reference, "-filter_complex", graph,
                     "-map", "[vmaf]", "-map", "[psnr]", "-map", "[ssim]",
                     "-fps_mode", "passthrough", "-f", "null", "-"], cwd=work)
-        with open(os.path.join(work, "vmaf.json"), encoding="utf-8") as stream:
+        scores = os.path.join(work, "vmaf.json")
+        if not os.path.isfile(scores) or not os.path.getsize(scores):
+            # libvmaf can refuse the pictures while FFmpeg still exits with status 0. The one in the macOS build
+            # refuses a side of 32 pixels, as libvmaf 3.0 and 3.1 do.
+            if re.search(rf"^libvmaf ERROR \w+: invalid size \({width}x{height}\)", log, re.M):
+                raise Stop("video.reference-too-small",
+                           f"This FFmpeg cannot score a reference of {width} by {height} pixels",
+                           "Use a reference more than 32 pixels wide and more than 32 pixels high, or resize the "
+                           "input before comparing it with itself")
+            raise RuntimeError("libvmaf wrote no report: " + "\n".join(log.strip().splitlines()[-8:]))
+        with open(scores, encoding="utf-8") as stream:
             vmaf = json.load(stream)
         frames = vmaf["frames"]
         if not frames:
@@ -2652,7 +2662,19 @@ def _with_directions(text, asked):
     return "\n".join(lines)
 
 
-COLOUR = re.compile(r"(?:[A-Za-z]+|(?:#|0x)?[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?)(?:@(?:0x[0-9A-Fa-f]{2}|\d*\.?\d+))?")
+# a name or 6 or 8 hex digits, then an opacity as FFmpeg writes it. No part can match the same digits two ways,
+# so a long setting is refused at once
+COLOUR = re.compile(r"(?:[A-Za-z]+|(?:#|0x)?[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?)"
+                    r"(?:@(?:0x[0-9A-Fa-f]+|\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?))?")
+
+
+def _colour(value, name):
+    """A colour setting, refused unless it is only a colour: FFmpeg would read anything after it as more of the filter."""
+    colour = _long_hex(value)
+    if not COLOUR.fullmatch(colour):
+        raise ValueError(f"{name} {value!r} is not a colour. Use a name such as white or a hex colour such as #ffffff, "
+                         "with @0.5 after it for half opacity")
+    return colour
 
 
 def _rgba(color):
@@ -2720,8 +2742,9 @@ def video_composite_text_overlay(inp, s, out_dir):
     # FFmpeg would draw a Windows line break as two
     text = re.sub("\r\n|[\r\v\f\x85\u2028\u2029]", "\n", str(s.get("text", "Sample Title")))
     size = int(s.get("font_size", 28))
-    color = _long_hex(str(s.get("color", "white")).strip()) or "white"
-    box_color = _long_hex(str(s.get("box_color", "black@0.5")).strip())
+    color = _colour(str(s.get("color", "white")).strip() or "white", "color")
+    box_color = str(s.get("box_color", "black@0.5")).strip()
+    box_color = box_color and _colour(box_color, "box_color")
     pos = s.get("position", "bottom")
     m = int(s.get("margin", 16))
     info = _probe(inp)
