@@ -36,6 +36,7 @@ from image_inputs import _float_to_16bit, _open, _reading, _several_frames, _tex
 from brand_kit import design_brand_apply_kit, design_brand_extract_kit  # noqa: E402
 from print_sheet import print_sheet  # noqa: E402
 from sheet_panels import panel_rectangles  # noqa: E402
+from frames_align import AlignError, align_frames  # noqa: E402
 
 PROVIDER = "pillow"
 
@@ -2023,6 +2024,7 @@ SPECIAL = (
     "image.animated.color-adjust",
     "animation.sprite.pack",
     "animation.sprite.unpack",
+    "animation.frames.align",
     "color.profile.inspect",
     "image.analyze.properties",
     "image.analyze.histogram",
@@ -2060,6 +2062,9 @@ def invoke(params):
 
     if capability == "animation.sprite.pack":
         return {"outputs": {"sprite_sheet": sprite_pack(params["inputs"]["frames"]["path"], settings, output_dir)}}
+
+    if capability == "animation.frames.align":
+        return {"outputs": align_frames(params["inputs"]["frames"]["path"], settings, output_dir)}
 
     if capability == "color.profile.inspect":
         return {"outputs": {"info": inspect_color_profile(params["inputs"]["profile"]["path"], output_dir)}}
@@ -2188,6 +2193,8 @@ def main():
         except WebPBudgetError as exc:
             response = _error(request_id, "provider.failed", str(exc),
                               "increase max_size_kb or reduce the image dimensions")
+        except AlignError as exc:
+            response = _error(request_id, "provider.failed", str(exc), exc.fix)
         except Exception as exc:  # the provider must never crash the caller
             response = _error(request_id, "provider.failed", f"{type(exc).__name__}: {exc}",
                               "check that the input file is valid and settings are in range")

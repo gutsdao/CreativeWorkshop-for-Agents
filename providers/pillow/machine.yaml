@@ -37,6 +37,7 @@ bindings:
   - image.animated.color-adjust@1
   - animation.sprite.pack@1
   - animation.sprite.unpack@1
+  - animation.frames.align@1
   - color.profile.inspect@1
   - image.adjust.invert@1
   - image.adjust.grayscale@1
@@ -74,7 +75,7 @@ bindings:
   - design.brand.apply-kit@1
   - material.texture.channel-pack@1
 
-version: 0.4.3
+version: 0.5.0
 status: experimental
 license: Apache-2.0           # this adapter; Pillow itself is MIT-CMU
 maintainers: []
