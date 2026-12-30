@@ -1095,6 +1095,134 @@ class Adapter(unittest.TestCase):
         out = self.invoke("image.geometry.crop@1", {"box": "0,0,4,4"}, path=path)["result"]["outputs"]["image"]
         self.assertEqual(_open_copy(out["path"]).getpixel((0, 0)), 20000)
 
+    def deep_tiff(self, name, rows, *, channels=1, big=False, packed=False, signed=False):
+        """A TIFF with 16-bit samples, written by hand: Pillow writes neither 16-bit colour nor the other byte order."""
+        order = ">" if big else "<"
+        data = b"".join(struct.pack(order + "H", value) for row in rows for pixel in row
+                        for value in (pixel if channels > 1 else (pixel,)))
+        if packed:
+            data = zlib.compress(data)
+        tags = {256: (3, len(rows[0])), 257: (3, len(rows)), 258: (3, None), 259: (3, 8 if packed else 1),
+                262: (3, 2 if channels > 2 else 1), 273: (4, None), 277: (3, channels), 278: (3, len(rows)),
+                279: (4, len(data)), 284: (3, 1)}
+        if signed:
+            tags[339] = (3, 2)  # signed integer samples
+        if channels == 4:
+            tags[338] = (3, 2)                                  # the fourth sample is how opaque the pixel is
+        depths_at = 8 + 2 + 12 * len(tags) + 4
+        entries = b""
+        for tag, (kind, value) in sorted(tags.items()):
+            count = channels if tag == 258 else 1
+            if tag == 258:
+                field = struct.pack(order + "I", depths_at) if channels > 2 else struct.pack(order + "HH", 16, 0)
+            elif kind == 3:
+                field = struct.pack(order + "HH", value, 0)
+            else:
+                field = struct.pack(order + "I", depths_at + 2 * channels if tag == 273 else value)
+            entries += struct.pack(order + "HHI", tag, kind, count) + field
+        path = os.path.join(self.dir, name)
+        with open(path, "wb") as f:
+            f.write((b"MM" if big else b"II") + struct.pack(order + "HI", 42, 8) + struct.pack(order + "H", len(tags))
+                    + entries + struct.pack(order + "I", 0) + struct.pack(order + "H" * channels, *[16] * channels) + data)
+        return path
+
+    def test_signed_16_bit_grays_are_not_mistaken_for_color(self):
+        for big in (False, True):
+            with self.subTest(big=big):
+                path = self.deep_tiff("signed.tif", [[25, 3000]], big=big, signed=True)
+                reply = self.invoke("image.geometry.flip@1", {"direction": "horizontal"}, path=path)
+                self.assertIn("result", reply, reply)
+                out = _open_copy(reply["result"]["outputs"]["image"]["path"])
+                self.assertEqual(list(out.get_flattened_data()), [3000, 25])
+
+        path = self.deep_tiff("negative.tif", [[0xffff, 25]], signed=True)
+        reply = self.invoke("image.geometry.flip@1", {"direction": "horizontal"}, path=path)
+        self.assertIn("outside 0 to 65535", reply["error"]["data"]["message"])
+        reply = self.invoke("image.format.convert@1", {"format": "tiff", "quality": 90}, path=path)
+        out = _open_copy(reply["result"]["outputs"]["image"]["path"])
+        self.assertEqual(list(out.get_flattened_data()), [-1, 25])
+
+    def test_16_bit_grays_in_the_other_byte_order_are_read_right(self):
+        ramp = [[x * 1000 + y * 10 for x in range(64)] for y in range(64)]
+        usual = self.deep_tiff("usual.tif", ramp)
+        other = self.deep_tiff("other.tif", ramp, big=True)     # as a scanner or a Mac writes it
+        self.assertEqual(_open_copy(other).mode, "I;16B")
+        for capability, settings in (("image.geometry.scale@1", {"factor": 0.5}),
+                                     ("image.geometry.resize@1", {"width": 32}),
+                                     ("image.geometry.rotate@1", {"degrees": 30, "expand": True}),
+                                     ("image.geometry.crop@1", {"box": "0,0,32,32"}),
+                                     ("image.geometry.flip@1", {"direction": "horizontal"}),
+                                     ("image.geometry.trim@1", {"tolerance": 0}),
+                                     ("image.format.convert@1", {"format": "png", "quality": 90}),
+                                     ("image.format.convert@1", {"format": "tiff", "quality": 90}),
+                                     ("image.format.convert@1", {"format": "jpeg", "quality": 90})):
+            with self.subTest(capability=capability, settings=settings):
+                made = []
+                for path in (usual, other):
+                    out = self.invoke(capability, settings, path=path)["result"]["outputs"]["image"]
+                    image = _open_copy(out["path"])
+                    made.append((image.mode, image.size, image.tobytes()))
+                self.assertEqual(made[0], made[1])
+                self.assertEqual(made[1][0], "L" if settings.get("format") == "jpeg" else "I;16")
+        # Half the size: the pixel between columns 10 and 11 of the ramp, not its bytes the wrong way round.
+        out = self.invoke("image.geometry.scale@1", {"factor": 0.5}, path=other)["result"]["outputs"]["image"]
+        self.assertAlmostEqual(_open_copy(out["path"]).getpixel((5, 0)), 10500, delta=20)
+        report = self.call({"method": "invoke", "params": {
+            "capability": "image.analyze.properties@1", "settings": {}, "inputs": {"image": {"path": other}},
+            "output_dir": self.dir}})[0]["result"]["outputs"]["properties"]["props"]
+        self.assertEqual(report["mode"], "I;16B")              # a report is about the file as it is
+
+    def test_transparency_survives_in_a_tiff(self):
+        palette = Image.new("P", (4, 4))
+        palette.putpalette([255, 0, 0, 0, 255, 0, 0, 0, 255])
+        palette.putdata([0, 1, 2, 0] * 4)
+        one_colour = Image.new("RGB", (4, 4), (10, 200, 30))
+        one_colour.putpixel((0, 0), (255, 0, 255))
+        gray = Image.new("L", (4, 4), 90)
+        gray.putpixel((0, 0), 7)
+        for name, image, clear, mode in (("palette", palette, 1, "RGBA"), ("colour", one_colour, (255, 0, 255), "RGBA"),
+                                         ("gray", gray, 7, "LA")):
+            with self.subTest(name=name):
+                path = os.path.join(self.dir, name + ".png")
+                image.save(path, transparency=clear)
+                before = _open_copy(path)
+                self.assertTrue(before.has_transparency_data)
+                out = self.invoke("image.format.convert@1", {"format": "tiff", "quality": 90}, path=path)
+                out = out["result"]["outputs"]["image"]
+                after = _open_copy(out["path"])
+                self.assertEqual((out["format"], after.mode, out["props"]["has_alpha"]), ("tiff", mode, True))
+                self.assertEqual(after.convert("RGBA").tobytes(), before.convert("RGBA").tobytes())
+                self.assertEqual(after.getchannel("A").getextrema(), (0, 255))
+
+        opaque = self.png("opaque.png", palette)                 # without a clear entry it stays a palette
+        out = self.invoke("image.format.convert@1", {"format": "tiff", "quality": 90}, path=opaque)
+        self.assertEqual(_open_copy(out["result"]["outputs"]["image"]["path"]).mode, "P")
+
+        deep = os.path.join(self.dir, "deep.png")
+        Image.new("I;16", (4, 4), 20000).save(deep, transparency=20000)
+        self.assertTrue(_open_copy(deep).has_transparency_data)
+        refused = self.invoke("image.format.convert@1", {"format": "tiff", "quality": 90}, path=deep)
+        self.assertIn("Convert it to PNG", refused["error"]["data"]["message"])
+
+    def test_16_bit_color_tiff_is_refused_before_precision_loss(self):
+        for channels, packed in itertools.product((3, 4), (False, True)):
+            rows = [[(x * 1000 + 7, y * 1000 + 3, 65535 - x * 500, 65535)[:channels] for x in range(64)]
+                    for y in range(64)]
+            path = self.deep_tiff("colour.tif", rows, channels=channels, packed=packed)
+            self.assertEqual(_open_copy(path).mode, "RGB" if channels == 3 else "RGBA")     # Pillow keeps 8 of the 16 bits
+            with self.subTest(channels=channels, packed=packed):
+                for capability, settings in (("image.geometry.flip@1", {"direction": "horizontal"}),
+                                             ("image.geometry.scale@1", {"factor": 0.5}),
+                                             ("image.format.convert@1", {"format": "png", "quality": 90}),
+                                             ("image.format.convert@1", {"format": "tiff", "quality": 90})):
+                    response = self.invoke(capability, settings, path=path)
+                    self.assertNotIn("result", response, capability)
+                    self.assertIn("16-bit color TIFF", response["error"]["data"]["message"])
+                # Asked for 8 bits, it is converted: a JPEG has no more.
+                out = self.invoke("image.format.convert@1", {"format": "jpeg", "quality": 95}, path=path)
+                red, green, blue = _open_copy(out["result"]["outputs"]["image"]["path"]).getpixel((40, 20))
+                self.assertTrue(abs(red - 156) < 6 and abs(green - 78) < 6 and abs(blue - 177) < 6, (red, green, blue))
+
     def test_palette_and_cmyk_images_can_be_edited(self):
         stripes = Image.new("L", (8, 8), 0)
         stripes.paste(255, (0, 0, 8, 1))
