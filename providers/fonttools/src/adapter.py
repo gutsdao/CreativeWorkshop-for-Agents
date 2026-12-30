@@ -25,8 +25,10 @@ from fontTools.ttLib.scaleUpem import scale_upem
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
 import bidi_runs  # noqa: E402
 import combine_layout  # noqa: E402
+import font_changes  # noqa: E402
 import icon_font  # noqa: E402
 import inspect_kerning  # noqa: E402
+import web_ranges  # noqa: E402
 
 PROVIDER = "fonttools"
 
@@ -678,6 +680,14 @@ def merge_combine(inp, s, out_dir, other):
                                "glyphs": len(merged.getGlyphOrder()), "bytes": os.path.getsize(out)}}}
 
 
+def subset_web_ranges(inp, s, out_dir):
+    return web_ranges.write(inp, s, out_dir, _characters, _name)
+
+
+def inspect_compare(inp, s, out_dir, other):
+    return font_changes.write(inp, other, s, out_dir, _characters, _name)
+
+
 HANDLERS = {
     "font.convert.web": convert_web,
     "font.convert.desktop": convert_desktop,
@@ -687,9 +697,11 @@ HANDLERS = {
     "font.inspect.coverage": inspect_coverage,
     "font.inspect.kerning": inspect_kerning.inspect,
     "font.inspect.metadata": inspect_metadata,
+    "font.inspect.compare": inspect_compare,
     "font.instance.static": instance_static,
     "font.merge.combine": merge_combine,
     "font.subset.characters": subset_characters,
+    "font.subset.web-ranges": subset_web_ranges,
 }
 
 
@@ -706,7 +718,7 @@ def invoke(params):
     inputs = params["inputs"]
     _require_single(inputs["font"]["path"])
     other = {}
-    if cap == "font.merge.combine":
+    if cap in ("font.merge.combine", "font.inspect.compare"):
         other["other"] = inputs["other"]["path"]
         _require_single(other["other"])
     return {"outputs": HANDLERS[cap](inputs["font"]["path"], params.get("settings") or {},
