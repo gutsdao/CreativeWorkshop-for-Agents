@@ -49,6 +49,7 @@ test("common tasks find the intended utility", () => {
     "remove noise from audio": "audio.restore.denoise",
     "make my podcast louder": "audio.podcast.clean-and-loud",
     "make a song shorter": "audio.edit.fit-length",
+    "bleep swear words": "audio.edit.bleep",
     "remove background": "image.background.remove",
     "word to pdf": "document.convert.office-to-pdf",
     "docx to pdf": "document.convert.office-to-pdf",

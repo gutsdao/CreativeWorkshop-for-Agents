@@ -14,6 +14,7 @@ import numpy as np
 import soundfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
+import declip  # noqa: E402
 import dynamic_range  # noqa: E402
 import fit_music  # noqa: E402
 import melody_drums  # noqa: E402
@@ -210,6 +211,11 @@ def separate_melody_drums(inp, s, out_dir):
     return melody_drums.write(np.atleast_2d(y), sr, float(s.get("strictness", 1)), str(s.get("format", "wav")), out_dir)
 
 
+def restore_declip(inp, s, out_dir):
+    y, sr = _read(inp, out_dir)
+    return declip.declip(np.atleast_2d(y), sr, s, out_dir)
+
+
 HANDLERS = {
     "audio.analyze.beats": analyze_beats,
     "audio.analyze.tempo": analyze_tempo,
@@ -217,6 +223,7 @@ HANDLERS = {
     "audio.analyze.key": analyze_key,
     "audio.analyze.dynamic-range": analyze_dynamic_range,
     "audio.edit.fit-length": fit_music.fit,
+    "audio.restore.declip": restore_declip,
     "audio.separate.melody-drums": separate_melody_drums,
 }
 VIDEO_HANDLERS = {"video.audio.sync": mic_sync.sync}
@@ -263,7 +270,7 @@ def main():
                 resp = _error(rid, "protocol.unknown-method", f"unknown method {req.get('method')!r}", "use describe or invoke")
             else:
                 resp = {"jsonrpc": "2.0", "id": rid, "result": method(req.get("params") or {})}
-        except (mic_sync.Stop, fit_music.Stop) as exc:
+        except (mic_sync.Stop, fit_music.Stop, declip.Stop) as exc:
             resp = _error(rid, exc.code, str(exc), exc.fix)
         except LookupError as exc:
             resp = _error(rid, "provider.unsupported", f"librosa does not implement {exc}", "check machine.yaml bindings")
