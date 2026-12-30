@@ -48,6 +48,7 @@ import fit_size as fitting  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import time_slice as time_slice_mod  # noqa: E402
+import title_cards  # noqa: E402
 
 PROVIDER = "ffmpeg"
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
@@ -88,6 +89,11 @@ def _even_frame(args):
     else:
         args[-1:-1] = ["-vf", crop]
     return args
+
+
+def _numbered(folder, name):
+    """A numbered-file pattern in a folder. FFmpeg would read a % in the folder's name as part of the numbering."""
+    return os.path.join(folder.replace("%", "%%"), name)
 
 
 def _run(args, cwd=None, *, even_frame=True):
@@ -3065,14 +3071,14 @@ def audio_edit_split(inp, s, out_dir):
     codec, lossy = _audio_codec(fmt, inp)
     stage = tempfile.mkdtemp(dir=out_dir)
     try:
-        pattern = os.path.join(stage, f"part_%04d.{fmt}")
+        pattern = _numbered(stage, f"part_%04d.{fmt}")
         args = ["-i", inp, "-vn", "-f", "segment", "-segment_time", f"{seg:.3f}", "-c:a", codec]
         if lossy:
             _encode_lossy(args, codec, "192k", pattern)
         elif fmt == "flac":
             # Cut straight to FLAC, every part keeps its place in the recording and has no length. Cut to WAV first.
             args[-1] = _probe(inp)["wav_codec"]
-            _run(args + [os.path.join(stage, "part_%04d.wav")])
+            _run(args + [_numbered(stage, "part_%04d.wav")])
             waves = sorted(name for name in os.listdir(stage) if name.endswith(".wav"))
             for at in range(0, len(waves), 50):  # many files a run, within the command line limit of Windows
                 batch = waves[at:at + 50]
@@ -3099,7 +3105,7 @@ def video_frames_extract(inp, s, out_dir):
     look = f"fps={fps}:eof_action=pass," + _sdr(info) + _square(info)
     stage = tempfile.mkdtemp(dir=out_dir)
     try:
-        pattern = os.path.join(stage, f"frame_%04d.{fmt}")
+        pattern = _numbered(stage, f"frame_%04d.{fmt}")
         _run(_picture(inp, info) + ["-vf", look.rstrip(","), "-frames:v", str(max_frames), pattern])
         out = os.path.join(out_dir, "frames.zip")
         files = _pack_zip(stage, out, {"fps": fps, "format": fmt})
@@ -3235,7 +3241,7 @@ def video_timeline_split(inp, s, out_dir):
     seg = max(0.5, float(s.get("segment_seconds", 1.0)))
     stage = tempfile.mkdtemp(dir=out_dir)
     try:
-        pattern = os.path.join(stage, "clip_%04d.mp4")
+        pattern = _numbered(stage, "clip_%04d.mp4")
         args = ["-i", inp, "-f", "segment", "-segment_time", f"{seg:.3f}", "-reset_timestamps", "1",
                 "-segment_time_delta", "0.001",  # rounding can put a cut just after its frame, which skips it
                 "-force_key_frames", f"expr:gte(t,n_forced*{seg:.3f})"]
@@ -3654,7 +3660,7 @@ def _reversed_picture(inp, info, folder):
     exact = ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p"]
     look = f"{_sdr(info)}{_square(info)}fps={fps:g}:start_time=0,crop=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1"
     _run(["-i", inp, "-map", "0:V:0", "-vf", look, *exact, "-g", "1", "-f", "segment",
-          "-segment_time", f"{(frames - 0.5) / fps:.6f}", "-reset_timestamps", "1", os.path.join(folder, "a%05d.mkv")],
+          "-segment_time", f"{(frames - 0.5) / fps:.6f}", "-reset_timestamps", "1", _numbered(folder, "a%05d.mkv")],
          even_frame=False)
     pieces = sorted(name for name in os.listdir(folder) if re.fullmatch(r"a\d+\.mkv", name))
     for name in pieces:
@@ -3675,7 +3681,7 @@ def _reversed_sound(inp, length, folder):
     os.mkdir(audio)
     _run(["-i", inp, "-map", "0:a:0", "-af", f"{SOUND_FROM_START},apad,atrim=end={length:.6f}",
           "-c:a", "pcm_f32le", "-f", "segment", "-segment_time", str(REVERSE_AUDIO_SECONDS),
-          "-reset_timestamps", "1", os.path.join(audio, "%08d.wav"), *_picture_in_play()])
+          "-reset_timestamps", "1", _numbered(audio, "%08d.wav"), *_picture_in_play()])
     listing = os.path.join(audio, "reverse.txt")
     pieces = sorted(os.listdir(audio), reverse=True)
     with open(listing, "w", encoding="ascii") as index:
@@ -3942,6 +3948,96 @@ def _ass_script(cues, s, width, height):
             lines.append(f"Dialogue: 0,{_ass_time(begin)},{_ass_time(finish)},Caption,,0,0,0,,{text}")
     return "\n".join(lines) + "\n"
 
+
+
+TITLES_FIX = "write each title as a line such as 0:05-0:10 name, its words on the lines below, and an empty line before the next"
+
+
+def _title_faces(font, folder):
+    """Copy the fonts of the titles into a folder. Returns the family and weight of the strong and the light letters, and
+    the characters that each of the two has."""
+    faces, letters = [], []
+    names = [font] * 2 if font else [os.path.join(FILES, name) for name in ("Poppins-ExtraBold.ttf", "Poppins-Medium.ttf")]
+    for number, path in enumerate(names):
+        if not os.path.isfile(path):
+            raise Stop("provider.missing-font", "the title fonts are not downloaded yet", "run: bin/cw add ffmpeg")
+        try:
+            with TTFont(path, fontNumber=0) as face:
+                family = face["name"].getDebugName(1)
+                bold = -1 if "OS/2" in face and face["OS/2"].fsSelection & 32 else 0
+                letters.append(set(face.getBestCmap() or {}))
+        except Exception as exc:
+            raise Stop("video.bad-font", "the font cannot be read", "give a TTF or OTF font") from exc
+        if not family or "," in family or not letters[-1]:
+            raise Stop("video.bad-font", "the font has no usable name or no letters", "give another TTF or OTF font")
+        faces.append((family, bold))
+        shutil.copyfile(path, os.path.join(folder, f"title{number}{os.path.splitext(path)[1].lower()}"))
+    return faces, dict(zip(("Strong", "Light"), letters))
+
+
+def _draw_lines(items, faces, folder, width, height):
+    """Draw every line alone on a black frame, and return where its ink is: left, top, right, bottom."""
+    wide, high = _even(width * 2), _even(max(height, 400))
+    boxes = []
+    for first in range(0, len(items), 100):
+        part = items[first:first + 100]
+        events = [f"Dialogue: 0,{title_cards.stamp(n / 25)},{title_cards.stamp((n + 1) / 25)},{style},,0,0,0,,"
+                  f"{{\\an7\\pos({width // 4},{high // 4})\\fs{size:.2f}\\bord0\\shad0}}{title_cards.escaped(text)}" for n, (style, size, text) in enumerate(part)]
+        with open(os.path.join(folder, "measure.ass"), "w", encoding="utf-8") as f:
+            f.write(title_cards.script(wide, high, faces, events))
+        log = _run(["-f", "lavfi", "-i", f"color=black:s={wide}x{high}:r=25", "-frames:v", str(len(part)), "-vf",
+                    "ass=measure.ass:fontsdir=.,format=gray,bbox=min_val=60", "-f", "null", "-"], cwd=folder)
+        lost = re.findall(r"failed to find any fallback with glyph 0x([0-9A-Fa-f]+)", log)
+        if lost:
+            shown = " ".join(dict.fromkeys(chr(int(code, 16)) for code in lost))
+            raise Stop("video.missing-letters", f"no font on this computer can draw: {shown}", "give a font that has these letters as the font input")
+        found = {int(n): tuple(map(int, box)) for n, *box in re.findall(r"n:(\d+) .*?x1:(-?\d+) x2:(-?\d+) y1:(-?\d+) y2:(-?\d+)", log)}
+        for n, (_, _, text) in enumerate(part):
+            if n not in found:
+                raise Stop("video.missing-letters", f"{text!r} has nothing that can be drawn", "use other words, or give a font that has them")
+            x1, x2, y1, y2 = found[n]
+            boxes.append((x1 - width // 4, y1 - high // 4, x2 + 1 - width // 4, y2 + 1 - high // 4))
+    return boxes
+
+
+def video_composite_titles(inp, s, out_dir, titles=None, font=None):
+    if not titles:
+        raise Stop("video.no-titles", "the text file with the titles is missing", "give it as the titles input: " + TITLES_FIX)
+    info = _probe(inp, exclude_cover_art=True)
+    if not info["has_video"]:
+        raise Stop("video.missing-picture", "this file has no picture to write titles on", "choose a video")
+    length = info["duration"] or _measure(inp)
+    if length <= 0:
+        raise Stop("video.unknown-length", "Cannot read how long the video is", "convert the video to MP4 first")
+    width, height = _shown_width(info) // 2 * 2, info["height"] // 2 * 2
+    if min(width, height) < 64:
+        raise Stop("video.picture-too-small", "the picture must be at least 64 pixels wide and high", "use a larger video")
+    look = {name: _hex(s.get(f"{name}_color", default), f"{name}_color") for name, default in
+            (("accent", "#FFB000"), ("text", "#FFFFFF"), ("second", "#E4E7EC"), ("panel", "#12151C"))}
+    look.update(style=s.get("style", "bar"), animation=s.get("animation", "smooth"), opacity=float(s.get("panel_opacity", 0.8)),
+                size=float(s.get("size", 1)), side=s.get("side", "left"), margin=float(s.get("margin", 8)))
+    out = os.path.join(os.path.abspath(out_dir), "titles.mp4")
+    with tempfile.TemporaryDirectory(dir=out_dir) as stage:
+        faces, letters = _title_faces(font, stage)
+        try:
+            listed = title_cards.read_titles(_read_subtitles(titles))
+            notes = title_cards.set_times(listed, length)
+            ruler = title_cards.Ruler(lambda items: _draw_lines(items, faces, stage, width, height),
+                                      lambda style, text: all(ord(char) in letters[style] for char in text if not char.isspace()))
+            events = title_cards.compose(listed, width, height, look, ruler)
+        except title_cards.TitleError as exc:
+            raise Stop("video.bad-titles", str(exc), TITLES_FIX) from exc
+        with open(os.path.join(stage, "titles.ass"), "w", encoding="utf-8") as f:
+            f.write(title_cards.script(width, height, faces, events))
+        sound = ["-c:a", "copy"] if info["audio_codec"] == "aac" else ["-c:a", "aac", "-b:a", "192k"]
+        # run inside the folder: relative names need no escaping on any system
+        _run(["-i", os.path.abspath(inp), "-map", "0:V:0", "-map", "0:a:0?", "-vf",
+              f"{_sdr(info)}{_square(info)}crop={width}:{height}:0:0,ass=titles.ass:fontsdir=."]
+             + _video_encode_args("mp4", crf=19) + sound + [out], cwd=stage)
+    made = _video_out(out, "mp4")
+    made["props"].update(titles=[{"kind": title["kind"], "start": round(title["start"], 2), "end": round(title["end"], 2),
+                                  "words": title["lines"][0]} for title in listed], notes=notes)
+    return {"video": made}
 
 
 def video_subtitle_sync(inp, s, out_dir, video=None):
@@ -4528,7 +4624,7 @@ def video_frames_assemble(zip_path, s, out_dir):
                         _run(["-i", src, "-frames:v", "1", dst])
                     except RuntimeError:
                         raise ValueError(UNREADABLE.format(entry.filename)) from None
-        pattern = os.path.join(stage, f"frame_%06d{ext}")
+        pattern = _numbered(stage, f"frame_%06d{ext}")
         out = os.path.join(out_dir, "assembled.mp4")
         # The first frame sets the size. Frames of another shape are fitted inside it, not stretched.
         first = _probe(pattern % 1)
@@ -4992,7 +5088,7 @@ def video_frames_to_sprite_sheet(inp, s, out_dir):
 
     stage = tempfile.mkdtemp(dir=out_dir)
     try:
-        pattern = os.path.join(stage, "frame_%03d.png")
+        pattern = _numbered(stage, "frame_%03d.png")
         select = "+".join(f"eq(n,{index})" for index in indices)
         vf = (
             f"select='{select}',{_square(info)}{_sdr(info)}"
@@ -5020,7 +5116,7 @@ def video_frames_to_sprite_sheet(inp, s, out_dir):
             )
             _run([
                 "-framerate", "1",
-                "-i", os.path.join(sheet_dir, "tile_%03d.png"),
+                "-i", _numbered(sheet_dir, "tile_%03d.png"),
                 "-vf", f"format=rgba,{tile}",
                 "-frames:v", "1",
                 out_png,
@@ -5423,6 +5519,7 @@ HANDLERS = {
     "video.composite.green-screen": ("video", video_composite_green_screen),
     "video.composite.before-after": ("video", video_composite_before_after),
     "video.composite.stack": ("video", video_composite_stack),
+    "video.composite.titles": ("video", video_composite_titles),
     "video.composite.text-overlay": ("video", video_composite_text_overlay),
     "video.effects.camera-move": ("video", video_effects_camera_move),
     "video.effects.fade": ("video", video_effects_fade),
