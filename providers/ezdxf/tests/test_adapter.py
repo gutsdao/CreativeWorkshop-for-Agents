@@ -294,9 +294,204 @@ class DxfTests(unittest.TestCase):
         described, unknown, missing = self.call(
             {"method": "describe"}, {"method": "dance"},
             {"method": "invoke", "params": {"capability": "vector.convert.nothing", "inputs": {}, "output_dir": self.tmp}})
-        self.assertEqual(described["result"]["bindings"], ["vector.convert.dxf@1", "vector.convert.embroidery@1"])
+        self.assertEqual(described["result"]["bindings"], ["drawing.convert.svg@1", "vector.convert.dxf@1", "vector.convert.embroidery@1"])
         self.assertEqual(unknown["error"]["data"]["code"], "protocol.unknown-method")
         self.assertEqual(missing["error"]["data"]["code"], "provider.unsupported")
+
+
+
+class DxfToSvgTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="cw-ezdxf-svg-")
+        self.counter = 0
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _next_dir(self):
+        self.counter += 1
+        out = os.path.join(self.tmp, f"out-{self.counter}")
+        os.makedirs(out, exist_ok=True)
+        return out
+
+    def _save_dxf(self, doc, name="input.dxf"):
+        path = os.path.join(self.tmp, f"{self.counter}-{name}")
+        self.counter += 1
+        doc.saveas(path)
+        return path
+
+    def _call(self, dxf_path, **settings):
+        out_dir = self._next_dir()
+        req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "invoke",
+            "params": {
+                "capability": "drawing.convert.svg@1",
+                "inputs": {"drawing": {"path": dxf_path}},
+                "settings": settings,
+                "output_dir": out_dir,
+            },
+        }
+        proc = subprocess.run(
+            [sys.executable, "-I", "-X", "utf8", ADAPTER],
+            input=json.dumps(req) + "\n",
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        return json.loads(proc.stdout.strip())
+
+    def _parse_svg(self, resp):
+        import xml.etree.ElementTree as ET
+        self.assertIn("result", resp, resp)
+        vec = resp["result"]["outputs"]["vector"]
+        root = ET.parse(vec["path"]).getroot()
+        return root, vec["props"], vec["path"]
+
+    def test_fixture_converts_with_layers_and_real_size(self):
+        fixture = os.path.join(ROOT, "conformance", "fixtures", "drawing", "part.dxf")
+        root, props, _ = self._parse_svg(self._call(fixture))
+        self.assertEqual(props["units"], "mm")
+        self.assertEqual(props["source_units"], "mm")
+        self.assertAlmostEqual(props["width"], 80.0, delta=0.5)
+        self.assertAlmostEqual(props["height"], 50.0, delta=0.5)
+        layer_names = [l["name"] for l in props["layers"]]
+        self.assertEqual(layer_names, ["CUT", "ENGRAVE"])
+        ns = {"s": "http://www.w3.org/2000/svg"}
+        groups = root.findall("s:g", ns)
+        self.assertEqual([g.attrib.get("data-layer") for g in groups], ["CUT", "ENGRAVE"])
+        self.assertTrue(root.attrib["width"].endswith("mm"))
+        self.assertTrue(root.attrib["height"].endswith("mm"))
+
+    def test_single_layer_mode_flattens_groups(self):
+        fixture = os.path.join(ROOT, "conformance", "fixtures", "drawing", "part.dxf")
+        root, props, _ = self._parse_svg(self._call(fixture, layers="single"))
+        ns = {"s": "http://www.w3.org/2000/svg"}
+        groups = root.findall("s:g", ns)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].attrib["id"], "drawing")
+        self.assertEqual(len(props["layers"]), 1)
+
+    def test_units_conversion_inch_and_px(self):
+        doc = ezdxf.new("R2000", units=ezdxf.units.MM)
+        doc.modelspace().add_lwpolyline([(0, 0), (25.4, 0), (25.4, 50.8), (0, 50.8)], close=True)
+        path = self._save_dxf(doc)
+
+        root_in, props_in, _ = self._parse_svg(self._call(path, units="inch"))
+        self.assertAlmostEqual(props_in["width"], 1.0, places=3)
+        self.assertAlmostEqual(props_in["height"], 2.0, places=3)
+        self.assertEqual(root_in.attrib["width"], "1in")
+        self.assertEqual(root_in.attrib["height"], "2in")
+
+        root_px, props_px, _ = self._parse_svg(self._call(path, units="px"))
+        self.assertAlmostEqual(props_px["width"], 96.0, places=2)
+        self.assertAlmostEqual(props_px["height"], 192.0, places=2)
+        self.assertEqual(root_px.attrib["width"], "96px")
+
+    def test_unitless_dxf_uses_default_units_and_warns(self):
+        doc = ezdxf.new("R2000")
+        doc.header["$INSUNITS"] = 0
+        doc.modelspace().add_line((0, 0), (2, 1))
+        path = self._save_dxf(doc)
+        _, props, _ = self._parse_svg(self._call(path, default_units="inch", units="mm"))
+        self.assertAlmostEqual(props["width"], 50.8, places=2)
+        self.assertAlmostEqual(props["height"], 25.4, places=2)
+        self.assertTrue(any("$INSUNITS" in w for w in props.get("warnings", [])))
+
+    def test_hidden_and_frozen_layers_skipped_unless_included(self):
+        doc = ezdxf.new("R2000", units=ezdxf.units.MM)
+        doc.layers.add("VISIBLE", color=1)
+        off_layer = doc.layers.add("OFF_LAYER", color=3)
+        off_layer.off()
+        frozen_layer = doc.layers.add("FROZEN_LAYER", color=5)
+        frozen_layer.freeze()
+        msp = doc.modelspace()
+        msp.add_line((0, 0), (10, 0), dxfattribs={"layer": "VISIBLE"})
+        msp.add_line((0, 10), (10, 10), dxfattribs={"layer": "OFF_LAYER"})
+        msp.add_line((0, 20), (10, 20), dxfattribs={"layer": "FROZEN_LAYER"})
+        path = self._save_dxf(doc)
+
+        _, props_default, _ = self._parse_svg(self._call(path))
+        self.assertEqual([l["name"] for l in props_default["layers"]], ["VISIBLE"])
+
+        _, props_all, _ = self._parse_svg(self._call(path, include_hidden=True))
+        self.assertEqual([l["name"] for l in props_all["layers"]], ["VISIBLE", "OFF_LAYER", "FROZEN_LAYER"])
+
+    def test_rich_entities_blocks_hatch_spline_ellipse_text(self):
+        doc = ezdxf.new("R2000", units=ezdxf.units.MM)
+        doc.layers.add("SHAPES", color=1)
+        blk = doc.blocks.new(name="HOLE_BLOCK")
+        blk.add_circle((0, 0), 3, dxfattribs={"color": 0})  # BYBLOCK
+
+        msp = doc.modelspace()
+        msp.add_arc((20, 20), 10, 0, 180, dxfattribs={"layer": "SHAPES"})
+        msp.add_ellipse((40, 20), major_axis=(8, 0), ratio=0.5, dxfattribs={"layer": "SHAPES"})
+        msp.add_spline([(0, 0), (10, 15), (20, 5), (30, 20)], dxfattribs={"layer": "SHAPES"})
+        hatch = msp.add_hatch(color=2, dxfattribs={"layer": "SHAPES"})
+        hatch.paths.add_polyline_path([(50, 0), (60, 0), (60, 10), (50, 10)], is_closed=True)
+        msp.add_blockref("HOLE_BLOCK", (10, 10), dxfattribs={"layer": "SHAPES", "color": 5})
+        msp.add_mtext(r"Line 1\PLine 2", dxfattribs={"layer": "SHAPES", "char_height": 3.0, "insert": (5, 35)})
+        path = self._save_dxf(doc)
+
+        root, props, _ = self._parse_svg(self._call(path, include_text=True))
+        ns = {"s": "http://www.w3.org/2000/svg"}
+        self.assertGreaterEqual(props["entity_count"], 6)
+        self.assertTrue(len(root.findall(".//s:circle", ns)) >= 1)
+        self.assertTrue(len(root.findall(".//s:path", ns)) >= 4)
+        self.assertEqual(len(root.findall(".//s:text", ns)), 1)
+        self.assertEqual(len(root.findall(".//s:tspan", ns)), 2)
+
+        root_no_text, _, _ = self._parse_svg(self._call(path, include_text=False))
+        self.assertEqual(len(root_no_text.findall(".//s:text", ns)), 0)
+
+    def test_aci7_adapts_to_background_and_padding_applies(self):
+        doc = ezdxf.new("R2000", units=ezdxf.units.MM)
+        doc.modelspace().add_line((0, 0), (20, 10), dxfattribs={"color": 7})
+        path = self._save_dxf(doc)
+        ns = {"s": "http://www.w3.org/2000/svg"}
+
+        root_white, props_white, _ = self._parse_svg(self._call(path, background="white", padding=5))
+        self.assertAlmostEqual(props_white["width"], 30.0, places=2)
+        self.assertAlmostEqual(props_white["height"], 20.0, places=2)
+        self.assertEqual(root_white.find("s:rect", ns).attrib["fill"], "#ffffff")
+        self.assertEqual(root_white.find(".//s:line", ns).attrib["stroke"], "#000000")
+
+        root_black, _, _ = self._parse_svg(self._call(path, background="black"))
+        self.assertEqual(root_black.find("s:rect", ns).attrib["fill"], "#000000")
+        self.assertEqual(root_black.find(".//s:line", ns).attrib["stroke"], "#ffffff")
+
+    def test_roundtrip_from_vector_convert_dxf_and_determinism(self):
+        # Convert conformance mark.svg -> DXF -> SVG and verify deterministic output
+        out1 = self._next_dir()
+        dxf_req = {
+            "jsonrpc": "2.0", "id": 1, "method": "invoke",
+            "params": {"capability": "vector.convert.dxf@1",
+                       "inputs": {"vector": {"path": MARK}}, "settings": {}, "output_dir": out1},
+        }
+        proc = subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER],
+                              input=json.dumps(dxf_req) + "\n", text=True, capture_output=True, check=True)
+        dxf_path = json.loads(proc.stdout.strip())["result"]["outputs"]["drawing"]["path"]
+
+        _, props1, svg1 = self._parse_svg(self._call(dxf_path))
+        _, _, svg2 = self._parse_svg(self._call(dxf_path))
+        self.assertGreater(props1["entity_count"], 0)
+        with open(svg1, "rb") as f1, open(svg2, "rb") as f2:
+            self.assertEqual(f1.read(), f2.read())
+
+    def test_empty_and_invalid_dxf_return_errors(self):
+        empty_doc = ezdxf.new("R2000", units=ezdxf.units.MM)
+        empty_path = self._save_dxf(empty_doc, "empty.dxf")
+        resp_empty = self._call(empty_path)
+        self.assertIn("error", resp_empty)
+        self.assertIn("no visible 2D geometry", resp_empty["error"]["message"])
+
+        bad_path = os.path.join(self.tmp, "corrupt.dxf")
+        with open(bad_path, "w", encoding="utf-8") as f:
+            f.write("NOT A VALID DXF FILE\n")
+        resp_bad = self._call(bad_path)
+        self.assertIn("error", resp_bad)
+        self.assertIn("could not read DXF", resp_bad["error"]["message"])
 
 
 if __name__ == "__main__":
