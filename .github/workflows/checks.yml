@@ -83,6 +83,19 @@ jobs:
             exit 1
           }
 
+      - name: Set up as a new Windows user, who has no uv yet
+        if: runner.os == 'Windows' && matrix.part == 'checks'
+        shell: pwsh
+        run: |
+          $fresh = "$env:RUNNER_TEMP\fresh"
+          git clone -q . $fresh
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'uv.exe')) }) -join ';'
+          & "$fresh\bin\cw-sync.cmd" update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$fresh\bin\cw.cmd" search resize
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$fresh\.cw\bin\uv.exe")) { Write-Error 'uv was not fetched into the folder'; exit 1 }
+
       - name: Prepare every tool, each in its own environment
         run: |
           for dir in providers/*/; do

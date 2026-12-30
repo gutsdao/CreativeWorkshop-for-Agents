@@ -1,4 +1,4 @@
-"""ThorVG provider: speaks provider-protocol@1 and renders Lottie animations to frames."""
+"""ThorVG provider: speaks provider-protocol@1 renders Lottie animations to frames and converts them."""
 import io
 import json
 import os
@@ -10,6 +10,7 @@ import thorvg_python as tvg
 from PIL import Image, ImageColor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lottie_convert  # noqa: E402
 import lottie_file  # noqa: E402
 import lottie_optimize  # noqa: E402
 from lottie_file import Stop  # noqa: E402
@@ -93,6 +94,7 @@ def _check(result):
 
 
 HANDLERS = {"animation.render.frames": render_frames,
+            "animation.lottie.convert": lottie_convert.convert,
             "animation.lottie.optimize": lottie_optimize.optimize}
 
 
