@@ -19,6 +19,7 @@ import fit_music  # noqa: E402
 import melody_drums  # noqa: E402
 import mic_sync  # noqa: E402
 import multicam  # noqa: E402
+import pitch_correct  # noqa: E402
 
 PROVIDER = "librosa"
 
@@ -205,6 +206,11 @@ def analyze_dynamic_range(inp, s, out_dir):
     return dynamic_range.analyze(y, sr, s, out_dir)
 
 
+def correct_pitch(inp, s, out_dir):
+    y, sr = _read(inp, out_dir)
+    return pitch_correct.correct(y, sr, s, out_dir)
+
+
 def separate_melody_drums(inp, s, out_dir):
     y, sr = _read(inp, out_dir)
     return melody_drums.write(np.atleast_2d(y), sr, float(s.get("strictness", 1)), str(s.get("format", "wav")), out_dir)
@@ -217,6 +223,7 @@ HANDLERS = {
     "audio.analyze.key": analyze_key,
     "audio.analyze.dynamic-range": analyze_dynamic_range,
     "audio.edit.fit-length": fit_music.fit,
+    "audio.pitch.correct": correct_pitch,
     "audio.separate.melody-drums": separate_melody_drums,
 }
 VIDEO_HANDLERS = {"video.audio.sync": mic_sync.sync}
@@ -263,7 +270,7 @@ def main():
                 resp = _error(rid, "protocol.unknown-method", f"unknown method {req.get('method')!r}", "use describe or invoke")
             else:
                 resp = {"jsonrpc": "2.0", "id": rid, "result": method(req.get("params") or {})}
-        except (mic_sync.Stop, fit_music.Stop) as exc:
+        except (mic_sync.Stop, fit_music.Stop, pitch_correct.Stop) as exc:
             resp = _error(rid, exc.code, str(exc), exc.fix)
         except LookupError as exc:
             resp = _error(rid, "provider.unsupported", f"librosa does not implement {exc}", "check machine.yaml bindings")
