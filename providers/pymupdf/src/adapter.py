@@ -19,6 +19,8 @@ from pathlib import PureWindowsPath
 from urllib.parse import unquote, unquote_plus
 
 import fitz
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import table_of_contents  # noqa: E402
 from fitz import mupdf
 from PIL import Image, ImageChops, ImageCms, ImageFilter, ImageMath, ImageOps, ImageSequence
 
@@ -2217,6 +2219,7 @@ HANDLERS = {
     "document.pdf.interleave": pdf_interleave,
     "document.pdf.bookmarks": pdf_bookmarks,
     "document.pdf.split-bookmarks": pdf_split_bookmarks,
+    "document.pdf.table-of-contents": table_of_contents.build,
     "document.scan.cleanup": scan_cleanup,
     "vector.convert.to-svg": vector_to_svg,
     "document.extract.attachments": extract_attachments,
