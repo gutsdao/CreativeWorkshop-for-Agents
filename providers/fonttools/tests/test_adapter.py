@@ -1646,5 +1646,251 @@ class KerningInspectionTests(unittest.TestCase):
                 self.assertIn(expected, resp["error"]["message"])
 
 
+class WebRangeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def font(self, codes, family="Test Sans", weight=400, embed=0, italic=False, width=5):
+        path = os.path.join(self.tmp, "font.ttf")
+        names = [".notdef", *(f"u{code:X}" for code in codes)]
+        pen = TTGlyphPen(None)
+        pen.moveTo((0, 0))
+        pen.lineTo((400, 0))
+        pen.lineTo((400, 500))
+        pen.closePath()
+        glyph, builder = pen.glyph(), FontBuilder(1000)
+        builder.setupGlyphOrder(names)
+        builder.setupCharacterMap(dict(zip(codes, names[1:])))
+        builder.setupGlyf({name: glyph for name in names})
+        builder.setupHorizontalMetrics({name: (600, 0) for name in names})
+        builder.setupHorizontalHeader(ascent=800, descent=-200)
+        builder.setupNameTable({"familyName": family, "styleName": "Regular"})
+        builder.setupOS2(usWeightClass=weight, usWidthClass=width, fsType=embed, fsSelection=1 if italic else 64)
+        builder.setupPost()
+        builder.save(path)
+        return path
+
+    def split(self, path, **settings):
+        line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "font.subset.web-ranges@1", "settings": settings, "inputs": {"font": {"path": path}},
+            "output_dir": tempfile.mkdtemp(dir=self.tmp)}}) + "\n"
+        reply = json.loads(subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=line, capture_output=True,
+                                          text=True, encoding="utf-8").stdout)
+        if "error" in reply:
+            return reply["error"]["message"], None
+        with zipfile.ZipFile(reply["result"]["outputs"]["archive"]["path"]) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+        css = files["fonts.css"].decode()
+        rules = {}
+        for name, body in re.findall(r"/\* (\S+) \*/\n@font-face \{(.*?)\n\}", css, re.S):
+            rules[name] = dict(re.findall(r"^  ([\w-]+): (.*);$", body, re.M))
+        return files, rules
+
+    @staticmethod
+    def codes(text):
+        found = set()
+        for part in text.split(", "):
+            first, _, last = part[2:].partition("-")
+            found |= set(range(int(first, 16), int(last or first, 16) + 1))
+        return found
+
+    def test_every_character_is_in_exactly_one_part(self):
+        codes = [*range(0x20, 0x7F), 0xE9, 0x11F, 0x1EA1, 0x3B1, 0x1F00, 0x416, 0x4D8, 0x5D0, 0x627, 0x905, 0xE01, 0x2200, 0x2605, 0x1680]
+        files, rules = self.split(self.font(codes))
+        self.assertEqual(set(rules), {"latin", "vietnamese", "latin-ext", "greek", "greek-ext", "cyrillic", "cyrillic-ext", "hebrew",
+                                      "arabic", "devanagari", "thai", "math", "symbols", "other"})
+        seen = [code for rule in rules.values() for code in self.codes(rule["unicode-range"])]
+        self.assertEqual(sorted(seen), sorted(codes))
+        for name, rule in rules.items():
+            file = re.search(r'url\("(.*?)"\)', rule["src"])[1]
+            with self.subTest(part=name), TTFont(io.BytesIO(files[file])) as part:
+                wanted = self.codes(rule["unicode-range"])
+                self.assertLessEqual(wanted, set(part.getBestCmap()))
+                self.assertLessEqual(set(part.getBestCmap()) - wanted, {0x20, 0x25CC, 0x200C, 0x200D})
+                self.assertEqual(part.flavor, "woff2")
+        self.assertEqual(files["fonts.css"].decode().rindex("/*"), files["fonts.css"].decode().index("/* latin */"))      # last, as it wins
+
+    def test_the_style_sheet_describes_the_font(self):
+        files, rules = self.split(self.font([65, 66], 'My "Best" Font', 700, italic=True), url="/fonts", display="optional")
+        rule = rules["latin"]
+        self.assertEqual((rule["font-family"], rule["font-weight"], rule["font-style"], rule["font-display"]),
+                         ('"My \\22 Best\\22  Font"', "700", "italic", "optional"))
+        self.assertEqual(rule["src"], 'url("/fonts/my-best-font-700-italic-latin.woff2") format("woff2")')
+        self.assertIn('url("my-best-font-700-italic-latin.woff2")', files["preview.html"].decode())       # opens from the folder
+        self.assertEqual(rule["unicode-range"], "U+41-42")
+        self.assertEqual(self.split(self.font([65]), family="Brand")[1]["latin"]["font-family"], '"Brand"')
+
+    def test_narrow_and_wide_fonts_say_so(self):
+        for width, wanted in ((1, "50%"), (3, "75%"), (4, "87.5%"), (5, None), (7, "125%"), (9, "200%")):
+            with self.subTest(width=width):
+                self.assertEqual(self.split(self.font([65], width=width))[1]["latin"].get("font-stretch"), wanted)
+
+    def test_what_the_maker_forbids_is_not_done(self):
+        for bits, words in ((0x0100, "may not be cut into parts"), (0x0108, "may not be cut into parts"), (0x0200, "only its bitmaps"),
+                            (0x0204, "only its bitmaps"), (0x0002, "may not be embedded")):
+            with self.subTest(bits=hex(bits)):
+                self.assertIn(words, self.split(self.font([65], embed=bits))[0])
+        for bits in (0, 0x0004, 0x0008):
+            self.assertIsNotNone(self.split(self.font([65], embed=bits))[1])
+
+    def test_a_family_name_cannot_leave_the_style_sheet(self):
+        name = 'A</style><script>alert("1")</script>&\\ é'
+        for files, rules in (self.split(self.font([65]), family=name), self.split(self.font([65], name))):
+            page, css = files["preview.html"].decode(), files["fonts.css"].decode()
+            self.assertEqual((page.count("</style>"), page.count("<script"), css.count("<")), (1, 0, 0))
+            written = rules["latin"]["font-family"]
+            self.assertEqual(re.sub(r"\\([0-9a-f]+) ", lambda m: chr(int(m[1], 16)), written[1:-1]), name)
+            self.assertIn(f"font:24px {written},serif", page)
+
+    def test_large_alphabets_come_in_pieces_and_parts_can_be_chosen(self):
+        path = self.font([65, 0x3B1, *range(0x4E00, 0x4E00 + 500)])
+        _, rules = self.split(path)
+        self.assertEqual(sorted(rules), ["east-asian-01", "east-asian-02", "east-asian-03", "greek", "latin"])
+        self.assertEqual(sorted(self.split(path, keep="Latin, greek")[1]), ["greek", "latin"])
+        self.assertEqual(len(self.split(path, keep="east-asian")[1]), 3)
+        self.assertIn("no part named thai. It has: east-asian, greek, latin", self.split(path, keep="latin,thai")[0])
+
+    def test_a_real_font_gets_smaller_and_a_forbidden_one_is_refused(self):
+        files, rules = self.split(FONT)
+        listed = json.loads(files["parts.json"])["parts"]
+        self.assertEqual({row["part"] for row in listed}, set(rules))
+        self.assertTrue(all(row["bytes"] == len(files[row["file"]]) for row in listed))
+        self.assertIn("may not be embedded", self.split(self.font([65], embed=2))[0])
+        self.assertIsNotNone(self.split(self.font([65], embed=8))[1])
+
+
+class FontCompareTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def font(self, name, widths, em=1000, shift=0, ascent=0.8, kern=False, version="1.0", rules=""):
+        """A font of plain blocks, given as character: width in shares of the em."""
+        path, builder = os.path.join(self.tmp, name), FontBuilder(em)
+        glyphs = {".notdef": 0.5, **{f"u{ord(char):X}": width for char, width in widths.items()}}
+        builder.setupGlyphOrder(list(glyphs))
+        builder.setupCharacterMap({ord(char): f"u{ord(char):X}" for char in widths})
+        drawn = {}
+        for glyph, width in glyphs.items():
+            pen = TTGlyphPen(None)
+            for i, (x, y) in enumerate(((0.05, 0), (width - 0.05, 0), (width - 0.05, 0.5 + (shift if glyph == "u42" else 0)))):
+                (pen.lineTo if i else pen.moveTo)((round(x * em), round(y * em)))
+            pen.closePath()
+            drawn[glyph] = pen.glyph()
+        builder.setupGlyf(drawn)
+        builder.setupHorizontalMetrics({glyph: (round(width * em), round(0.05 * em)) for glyph, width in glyphs.items()})
+        builder.setupHorizontalHeader(ascent=round(ascent * em), descent=round(-0.2 * em))
+        builder.setupNameTable({"familyName": "Blocks", "styleName": "Regular", "version": f"Version {version}"})
+        builder.setupOS2(sTypoAscender=round(0.8 * em), usWinAscent=round(0.8 * em))
+        builder.setupPost()
+        if kern:
+            addOpenTypeFeaturesFromString(builder.font, "feature kern { pos u41 u42 -50; } kern;")
+        if rules:
+            addOpenTypeFeaturesFromString(builder.font, rules)
+        builder.save(path)
+        return path
+
+    def compare(self, one, two, **settings):
+        line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "font.inspect.compare@1", "settings": settings, "output_dir": self.tmp,
+            "inputs": {"font": {"path": one}, "other": {"path": two}}}}) + "\n"
+        reply = json.loads(subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=line, capture_output=True,
+                                          text=True, encoding="utf-8").stdout)
+        with open(reply["result"]["outputs"]["report"]["path"], encoding="utf-8") as f:
+            return json.load(f)
+
+    def varied(self, name, rules):
+        """With an axis for its weight."""
+        path = self.font(name, self.PLAIN)
+        with TTFont(path) as font:
+            builder = FontBuilder(font=font)
+            builder.setupFvar([("wght", 100, 400, 900, "Weight")], [])
+            addOpenTypeFeaturesFromString(font, rules)
+            font.save(path)
+        return path
+
+    PLAIN = {"A": 0.6, "B": 0.55, "C": 0.5, "é": 0.5}
+
+    def test_the_same_font_in_other_units_and_formats_has_not_changed(self):
+        one = self.font("one.ttf", self.PLAIN)
+        for other in (self.font("fine.ttf", self.PLAIN, em=2000), one):
+            report = self.compare(one, other)
+            self.assertTrue(report["same_layout"])
+            self.assertEqual(report["advice"], ["Text will look and break as before."])
+            self.assertEqual(set(report["facts"]) - {"units_per_em"}, set())
+        web = os.path.join(self.tmp, "web.woff2")
+        with TTFont(one) as font:
+            font.flavor = "woff2"
+            font.save(web)
+        self.assertTrue(self.compare(one, web)["same_layout"])
+
+    def test_new_missing_wider_and_redrawn_characters(self):
+        old = self.font("old.ttf", self.PLAIN)
+        new = self.font("new.ttf", {"A": 0.65, "B": 0.55, "C": 0.5, "Ж": 0.7}, shift=0.1, version="2.0")
+        report = self.compare(old, new)
+        self.assertEqual(report["characters"], {"before": 4, "after": 4, "removed": 1, "added": 1, "new_width": 1, "redrawn": 2,
+                                                "new_kerning": 0})
+        self.assertEqual((report["removed"][0]["character"], report["added"][0]["name"]), ("é", "Cyrillic capital letter zhe"))
+        self.assertEqual(report["new_width"][0], {"character": "A", "code": "U+0041", "name": "Latin capital letter a",
+                                                  "before": 0.6, "after": 0.65})
+        self.assertEqual([row["character"] for row in report["redrawn"]], ["A", "B"])
+        self.assertFalse(report["same_layout"])
+        self.assertEqual(len(report["advice"]), 2)
+        self.assertEqual(report["facts"], {"version": {"before": "Version 1.0", "after": "Version 2.0"}})
+
+    def test_a_redrawn_letter_at_the_same_width_keeps_the_layout(self):
+        report = self.compare(self.font("old.ttf", self.PLAIN), self.font("new.ttf", self.PLAIN, shift=0.1))
+        self.assertTrue(report["same_layout"])
+        self.assertIn("1 characters were redrawn at the same width", report["advice"][0])
+        self.assertEqual(self.compare(os.path.join(self.tmp, "old.ttf"), os.path.join(self.tmp, "new.ttf"),
+                                      tolerance=10)["characters"]["redrawn"], 0)
+
+    def test_new_values_of_the_same_kerning_are_found(self):
+        def kerned(name, rule, **more):
+            return self.font(name, self.PLAIN, rules=f"feature kern {{ {rule} }} kern;", **more)
+
+        old = kerned("old.ttf", "pos u42 u43 -80;")
+        report = self.compare(old, kerned("new.ttf", "pos u42 u43 80;"))
+        self.assertIs(report["same_layout"], False)
+        self.assertEqual(report["new_kerning"], [{"pair": "BC", "before": -0.08, "after": 0.08}])
+        self.assertEqual((report["features"], report["not_checked"]), ({"removed": [], "added": []}, []))
+        self.assertIn("1 pairs of characters stand closer or farther apart", report["advice"][0])
+        # The same spaces, written with classes or in other units, are no change.
+        for other in (kerned("fine.ttf", "pos u42 u43 -160;", em=2000), kerned("class.ttf", "pos [u42] [u43] -80;"),
+                      kerned("same.ttf", "enum pos [u42] [u43] -80;")):
+            report = self.compare(old, other)
+            self.assertIs(report["same_layout"], True, report["advice"])
+        classes = "pos [u41 u42] [u43 uE9] -40; pos u41 u42 10;"
+        report = self.compare(kerned("one.ttf", classes), kerned("two.ttf", "pos u41 uE9 -10; " + classes))
+        self.assertEqual(report["new_kerning"], [{"pair": "Aé", "before": -0.04, "after": -0.01}])
+
+    def test_other_rules_that_differ_are_not_called_the_same(self):
+        ligature, optional = "feature liga { sub u41 u42 by u43; } liga;", "feature smcp { sub u41 by u42; } smcp;"
+        plain = self.font("plain.ttf", self.PLAIN)
+        report = self.compare(plain, self.font("liga.ttf", self.PLAIN, rules=ligature))
+        self.assertEqual((report["same_layout"], report["not_checked"]), (None, ["liga (ligatures)"]))
+        self.assertIn("was not checked", report["advice"][0])
+        # Rules that a variable font swaps along its axes list several others at once.
+        swap = ligature + ("lookup other { sub u41 by u42; } other; conditionset heavy { wght 600 900; } heavy; "
+                           "variation rvrn heavy { lookup other; } rvrn;")
+        self.assertEqual(self.compare(self.varied("v.ttf", swap), self.varied("w.ttf", swap))["not_checked"], [])
+        self.assertEqual(self.compare(self.varied("v.ttf", swap), self.varied("w.ttf", swap.replace("by u42", "by uE9")))["not_checked"],
+                         ["variations"])
+        same = self.compare(self.font("a.ttf", self.PLAIN, rules=ligature), self.font("b.ttf", self.PLAIN, rules=optional + ligature))
+        self.assertEqual((same["same_layout"], same["features"]["added"]), (True, ["smcp (small capitals)"]))
+        # The rule is still called liga, but does something else.
+        report = self.compare(self.font("a.ttf", self.PLAIN, rules=ligature), self.font("b.ttf", self.PLAIN, rules=ligature.replace("by u43", "by uE9")))
+        self.assertEqual((report["same_layout"], report["features"]), (None, {"removed": [], "added": []}))
+
+    def test_line_height_and_kerning(self):
+        old = self.font("old.ttf", self.PLAIN, kern=True)
+        report = self.compare(old, self.font("new.ttf", self.PLAIN, ascent=0.9))
+        self.assertEqual(report["line_height"], {"ascent": {"before": 0.8, "after": 0.9}})
+        self.assertEqual(report["features"], {"removed": ["kern (kerning)"], "added": []})
+        self.assertFalse(report["same_layout"])
+        self.assertEqual(len(report["advice"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

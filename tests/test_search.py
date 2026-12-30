@@ -18,6 +18,7 @@ FIRST = {
     "photo too dark": "image.enhance.low-light",
     "convert nef to png": "image.format.develop-raw",
     "develop raw photo": "image.format.develop-raw",
+    "make a crossword": "document.generate.crossword",
     "make image smaller": ("image.geometry.resize", "image.compress.optimize", "image.compress.lossy",
                            "image.web.hero-compress", "image.compress.web-budget"),
     "merge pdfs": "document.pdf.merge",
