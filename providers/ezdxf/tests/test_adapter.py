@@ -494,5 +494,162 @@ class DxfToSvgTests(unittest.TestCase):
         self.assertIn("could not read DXF", resp_bad["error"]["message"])
 
 
+    # --- Review follow-ups for drawing.convert.svg (fixtures in conformance/fixtures/drawing) ---
+
+    @staticmethod
+    def _segments_cross(a, b, c, d):
+        def orient(p, q, r):
+            v = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+            return 0 if abs(v) < 1e-9 else (1 if v > 0 else -1)
+        return orient(a, b, c) * orient(a, b, d) < 0 and orient(c, d, a) * orient(c, d, b) < 0
+
+    @classmethod
+    def _is_simple_polygon(cls, pts):
+        n = len(pts)
+        for i in range(n):
+            for j in range(i + 1, n):
+                if j == i or (j + 1) % n == i or (i + 1) % n == j:
+                    continue
+                if cls._segments_cross(pts[i], pts[(i + 1) % n], pts[j], pts[(j + 1) % n]):
+                    return False
+        return True
+
+    @staticmethod
+    def _polygon_area(pts):
+        return abs(sum(pts[i][0] * pts[(i + 1) % len(pts)][1] - pts[(i + 1) % len(pts)][0] * pts[i][1]
+                       for i in range(len(pts)))) / 2.0
+
+    def test_solid_and_trace_quads_keep_perimeter_order(self):
+        fixture = os.path.join(ROOT, "conformance", "fixtures", "drawing", "solid-quads.dxf")
+        root, props, _ = self._parse_svg(self._call(fixture))
+        ns = {"s": "http://www.w3.org/2000/svg"}
+        polygons = []
+        for poly in root.findall(".//s:polygon", ns):
+            polygons.append([tuple(float(v) for v in pair.split(",")) for pair in poly.attrib["points"].split()])
+        self.assertEqual(len(polygons), 3)
+        quads = [p for p in polygons if len(p) == 4]
+        self.assertEqual(len(quads), 2)
+        for pts in polygons:
+            self.assertTrue(self._is_simple_polygon(pts), f"self-crossing polygon: {pts}")
+        for pts in quads:
+            # A 20 x 10 rectangle covers 200 mm^2; a bowtie would cancel out to far less.
+            self.assertAlmostEqual(self._polygon_area(pts), 200.0, places=3)
+            xs = sorted({round(x, 6) for x, _ in pts})
+            ys = sorted({round(y, 6) for _, y in pts})
+            self.assertEqual(len(xs), 2)
+            self.assertEqual(len(ys), 2)
+            self.assertAlmostEqual(xs[1] - xs[0], 20.0, places=3)
+            self.assertAlmostEqual(ys[1] - ys[0], 10.0, places=3)
+        triangle = [p for p in polygons if len(p) == 3]
+        self.assertEqual(len(triangle), 1)
+        self.assertAlmostEqual(self._polygon_area(triangle[0]), 100.0, places=3)
+        self.assertAlmostEqual(props["width"], 80.0, places=3)
+        self.assertAlmostEqual(props["height"], 10.0, places=3)
+
+    def test_array_inserts_export_every_grid_instance(self):
+        fixture = os.path.join(ROOT, "conformance", "fixtures", "drawing", "array-insert.dxf")
+        root, props, _ = self._parse_svg(self._call(fixture))
+        ns = {"s": "http://www.w3.org/2000/svg"}
+        circles = root.findall(".//s:circle", ns)
+        # 3x2 array (6) + rotated 1x3 array (3) + 2x2 array nested in a block (4)
+        self.assertEqual(len(circles), 13)
+        self.assertEqual(props["entity_count"], 13)
+        centres = sorted((round(float(c.attrib["cx"]), 3), round(float(c.attrib["cy"]), 3)) for c in circles)
+        self.assertEqual(len(set(centres)), 13, "array instances must land at distinct positions")
+        for c in circles:
+            self.assertAlmostEqual(float(c.attrib["r"]), 2.0, places=3)
+        # Grid spacing and the 90-degree rotation survive.
+        expected = [(2 + 10 * c, 53 - 10 * r) for c in range(2) for r in range(3)]
+        expected += [(57, 53 - 8 * c) for c in range(3)]
+        expected += [(2 + 6 * c, 8 - 6 * r) for c in range(2) for r in range(2)]
+        self.assertEqual(centres, sorted((float(x), float(y)) for x, y in expected))
+        self.assertAlmostEqual(props["width"], 59.0, delta=0.01)
+        self.assertAlmostEqual(props["height"], 55.0, delta=0.01)
+
+    def test_aligned_text_stays_inside_the_canvas(self):
+        fixture = os.path.join(ROOT, "conformance", "fixtures", "drawing", "aligned-text.dxf")
+        root, props, _ = self._parse_svg(self._call(fixture))
+        ns = {"s": "http://www.w3.org/2000/svg"}
+        texts = root.findall(".//s:text", ns)
+        self.assertEqual(len(texts), 5)
+        by_content = {"".join(t.itertext()): t for t in texts}
+        right = by_content["RIGHT TEXT"]
+        self.assertEqual(right.attrib["text-anchor"], "end")
+        # The right-aligned text is anchored on its align point (100, 45), i.e. the right edge of the frame.
+        self.assertAlmostEqual(float(right.attrib["x"]), 100.0, places=3)
+        self.assertAlmostEqual(float(right.attrib["y"]), 15.0, places=3)
+        self.assertEqual(by_content["CENTRE"].attrib["text-anchor"], "middle")
+        self.assertAlmostEqual(float(by_content["ALIGNED"].attrib["x"]), 27.5, places=3)
+        self.assertEqual(by_content["ALIGNED"].attrib["text-anchor"], "middle")
+        fit = by_content["FIT"]
+        self.assertEqual(fit.attrib["text-anchor"], "middle")
+        self.assertAlmostEqual(float(fit.attrib["x"]), 75.0, places=3)
+        self.assertNotIn("rotate(-180", fit.attrib.get("transform", ""), "fit text picked right-to-left must stay upright")
+        self.assertEqual(by_content["NOTE"].attrib["text-anchor"], "end")
+
+        # Export each text alone, so no surrounding frame hides a wrong text box.
+        source = ezdxf.readfile(fixture)
+        count = len(source.modelspace())
+        for index in range(count):
+            entity = source.modelspace()[index]
+            if entity.dxftype() not in ("TEXT", "MTEXT"):
+                continue
+            doc = ezdxf.readfile(fixture)
+            msp = doc.modelspace()
+            for i, e in enumerate(list(msp)):
+                if i != index:
+                    msp.delete_entity(e)
+            for rotation in (None, 0, 60):
+                if rotation is not None:
+                    e = doc.modelspace()[0]
+                    if e.dxftype() == "TEXT" and e.dxf.halign in (3, 5):
+                        continue
+                    if e.dxftype() == "MTEXT":
+                        e.set_rotation(rotation)
+                    else:
+                        e.dxf.rotation = rotation
+                only = self._save_dxf(doc)
+                out, _, _ = self._parse_svg(self._call(only))
+                t = out.find(".//s:text", ns)
+                _, _, w, h = [float(v) for v in out.attrib["viewBox"].split()]
+                x, y = float(t.attrib["x"]), float(t.attrib["y"])
+                size = float(t.attrib["font-size"])
+                content = "".join(t.itertext())
+                # Conservative estimate of the drawn text, based on 0.55 em per character.
+                width = size * 0.55 * len(content)
+                if t.attrib["text-anchor"] == "end":
+                    left, right_edge = -width, 0.0
+                elif t.attrib["text-anchor"] == "middle":
+                    left, right_edge = -width / 2.0, width / 2.0
+                else:
+                    left, right_edge = 0.0, width
+                angle = 0.0
+                if "transform" in t.attrib:
+                    angle = math.radians(float(t.attrib["transform"].split("(")[1].split()[0]))
+                for lx, ly in ((left, -0.7 * size), (right_edge, -0.7 * size), (right_edge, 0.0), (left, 0.0)):
+                    px = x + lx * math.cos(angle) - ly * math.sin(angle)
+                    py = y + lx * math.sin(angle) + ly * math.cos(angle)
+                    msg = f"{content!r} rotation={rotation} corner=({px}, {py}) canvas=({w}, {h})"
+                    self.assertTrue(-1e-6 <= px <= w + 1e-6 and -1e-6 <= py <= h + 1e-6, msg)
+
+    def test_strokes_stay_positive_at_low_precision(self):
+        fixture = os.path.join(ROOT, "conformance", "fixtures", "drawing", "thin-strokes.dxf")
+        ns = {"s": "http://www.w3.org/2000/svg"}
+        for settings in ({"units": "inch", "precision": 1}, {"units": "inch", "precision": 2},
+                         {"units": "mm", "precision": 1, "stroke_width": 0.01},
+                         {"units": "inch", "precision": 1, "stroke_width": 0.01, "uniform_stroke": True}):
+            root, _, _ = self._parse_svg(self._call(fixture, **settings))
+            widths = [el.attrib["stroke-width"] for el in root.iter() if "stroke-width" in el.attrib]
+            self.assertEqual(len(widths), 3, settings)
+            for w in widths:
+                self.assertGreater(float(w), 0.0, f"zero-width stroke with {settings}")
+            dots = [el for el in root.findall(".//s:circle", ns) if el.attrib.get("stroke") == "none"]
+            self.assertEqual(len(dots), 1)
+            self.assertGreater(float(dots[0].attrib["r"]), 0.0)
+        # Normal precision keeps the usual rounded value.
+        root, _, _ = self._parse_svg(self._call(fixture))
+        self.assertEqual(root.find(".//s:line", ns).attrib["stroke-width"], "0.25")
+
+
 if __name__ == "__main__":
     unittest.main()

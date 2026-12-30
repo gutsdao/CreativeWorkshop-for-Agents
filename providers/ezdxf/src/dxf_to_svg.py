@@ -5,6 +5,7 @@ import re
 import xml.etree.ElementTree as ET
 
 import ezdxf
+from ezdxf import bbox as ezbbox
 from ezdxf import colors as dxf_colors
 from ezdxf import path as ezpath
 from ezdxf import units as dxf_units
@@ -79,6 +80,16 @@ def _fmt(value, precision):
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return "0" if text in ("", "-0") else text
+
+
+def _fmt_positive(value, precision):
+    """Format a length that must stay visible, keeping extra decimals if rounding would turn it into 0."""
+    text = _fmt(value, precision)
+    digits = precision
+    while value > 0 and float(text) == 0.0 and digits < 12:
+        digits += 1
+        text = _fmt(value, digits)
+    return text
 
 
 def _safe_id(name, used):
@@ -179,7 +190,16 @@ def _collect_entities(doc, entities, include_hidden, parent_layer=None, parent_c
                     warnings.append(f"Skipped deeply nested block reference {entity.dxf.get('name', '')!r}")
                 continue
             try:
-                virtual = list(entity.virtual_entities())
+                rows = int(entity.dxf.get("row_count", 1) or 1)
+                cols = int(entity.dxf.get("column_count", 1) or 1)
+                if rows > 1 or cols > 1:
+                    # Array insert (MINSERT): virtual_entities() only yields the first grid element.
+                    references = list(entity.multi_insert())
+                else:
+                    references = [entity]
+                virtual = []
+                for reference in references:
+                    virtual.extend(reference.virtual_entities())
             except Exception:
                 if warnings is not None:
                     warnings.append(f"Could not expand block reference {entity.dxf.get('name', '')!r}")
@@ -287,9 +307,7 @@ def _extract_primitives(doc, collected, include_text, default_stroke_mm, uniform
             verts = entity.wcs_vertices()
             if len(verts) < 3:
                 continue
-            # DXF SOLID/TRACE stores vertices in bowtie order (0, 1, 3, 2) for quads.
-            if dxftype in ("SOLID", "TRACE") and len(verts) == 4:
-                verts = [verts[0], verts[1], verts[3], verts[2]]
+            # wcs_vertices() already returns SOLID/TRACE corners in perimeter order.
             pts = [(float(v.x) * unit_to_out, float(v.y) * unit_to_out) for v in verts]
             primitives.append({
                 "kind": "polygon", "layer": layer_name, "color": color,
@@ -308,38 +326,126 @@ def _extract_primitives(doc, collected, include_text, default_stroke_mm, uniform
         elif dxftype in ("TEXT", "MTEXT"):
             if not include_text:
                 continue
-            if dxftype == "TEXT":
-                content = str(entity.dxf.get("text", "") or "").strip()
-                ins = entity.dxf.insert
-                height = abs(float(entity.dxf.get("height", 2.5))) * unit_to_out
-                rotation = float(entity.dxf.get("rotation", 0.0))
-                halign = int(entity.dxf.get("halign", 0))
-                anchor = "middle" if halign == 1 else ("end" if halign == 2 else "start")
-            else:
-                content = entity.plain_text().strip()
-                ins = entity.dxf.insert
-                height = abs(float(entity.dxf.get("char_height", 2.5))) * unit_to_out
-                rotation = float(entity.dxf.get("rotation", 0.0))
-                attach = int(entity.dxf.get("attachment_point", 1))
-                anchor = "middle" if attach in (2, 5, 8) else ("end" if attach in (3, 6, 9) else "start")
-            if not content:
-                continue
-            tx, ty = float(ins.x) * unit_to_out, float(ins.y) * unit_to_out
-            font_size = max(height, 1.0 * mm_to_out)
-            est_w = max(font_size * 0.6 * max(len(line) for line in content.splitlines()), font_size)
-            est_h = font_size * max(1, len(content.splitlines()))
-            primitives.append({
-                "kind": "text", "layer": layer_name, "color": color,
-                "x": tx, "y": ty, "font_size": font_size, "rotation": rotation,
-                "anchor": anchor, "lines": content.splitlines(),
-                "bounds": [(tx, ty - est_h), (tx + est_w, ty + est_h)],
-            })
+            prim = _text_primitive(entity, dxftype, layer_name, color, unit_to_out, mm_to_out)
+            if prim is not None:
+                primitives.append(prim)
         else:
             skipped_types[dxftype] = skipped_types.get(dxftype, 0) + 1
 
     for dtype, count in sorted(skipped_types.items()):
         warnings.append(f"Skipped {count} unsupported {dtype} {'entity' if count == 1 else 'entities'}")
     return primitives, sum(skipped_types.values())
+
+
+# Vertical alignment of the anchor point, shared by TEXT and MTEXT.
+_V_BASELINE, _V_BOTTOM, _V_MIDDLE, _V_TOP = 0, 1, 2, 3
+
+
+def _text_primitive(entity, dxftype, layer_name, color, unit_to_out, mm_to_out):
+    """Build a text primitive whose position, anchor and bounds respect DXF alignment.
+
+    DXF TEXT keeps its real anchor in the align point for every justification except
+    left/baseline; ALIGNED and FIT text spans from the insert point to the align point.
+    """
+    span = None
+    width_factor = 1.0
+    if dxftype == "TEXT":
+        content = str(entity.dxf.get("text", "") or "").strip()
+        height = abs(float(entity.dxf.get("height", 2.5)))
+        width_factor = abs(float(entity.dxf.get("width", 1.0) or 1.0))
+        halign = int(entity.dxf.get("halign", 0))
+        valign = int(entity.dxf.get("valign", 0))
+        insert = entity.dxf.insert
+        align_point = entity.dxf.align_point if entity.dxf.hasattr("align_point") else insert
+        rotation = float(entity.dxf.get("rotation", 0.0))
+        if halign in (3, 5):  # ALIGNED / FIT: stretched between insert and align point, centred, baseline
+            pos = insert.lerp(align_point, 0.5)
+            span = float(insert.distance(align_point))
+            if span > 1e-12:
+                rotation = math.degrees(math.atan2(align_point.y - insert.y, align_point.x - insert.x))
+                # Keep the text upright when the two points were picked from right to left.
+                if rotation > 90.0:
+                    rotation -= 180.0
+                elif rotation <= -90.0:
+                    rotation += 180.0
+            h_align, v_align = 1, _V_BASELINE
+        else:
+            # Left/baseline text sits on the insert point; every other justification uses the align point.
+            pos = insert if (halign == 0 and valign == 0) else align_point
+            if halign == 4:  # MIDDLE: centred horizontally and vertically
+                h_align, v_align = 1, _V_MIDDLE
+            else:
+                h_align = halign if halign in (1, 2) else 0
+                v_align = valign if valign in (1, 2, 3) else _V_BASELINE
+    else:
+        content = entity.plain_text().strip()
+        pos = entity.dxf.insert
+        height = abs(float(entity.dxf.get("char_height", 2.5)))
+        try:
+            rotation = float(entity.get_rotation())
+        except Exception:
+            rotation = float(entity.dxf.get("rotation", 0.0))
+        attach = int(entity.dxf.get("attachment_point", 1))
+        if attach not in range(1, 10):
+            attach = 1
+        h_align = (attach - 1) % 3  # 0 left, 1 centre, 2 right
+        v_align = {0: _V_TOP, 1: _V_MIDDLE, 2: _V_BOTTOM}[(attach - 1) // 3]
+    if not content:
+        return None
+
+    lines = content.splitlines() or [content]
+    anchor = {0: "start", 1: "middle", 2: "end"}[h_align]
+    font_size = max(height * unit_to_out, 1.0 * mm_to_out)
+    ax, ay = float(pos.x) * unit_to_out, float(pos.y) * unit_to_out
+
+    # Estimate the rendered box in the text's own frame (x along the baseline, y up from it).
+    longest = max(len(line) for line in lines)
+    est_w = max(font_size * 0.75 * longest * width_factor, font_size)
+    if span is not None and span > 0:
+        est_w = max(span * unit_to_out, font_size * 0.5)
+    spacing = font_size * 1.2
+    extra = spacing * (len(lines) - 1)
+    descent = 0.3 * font_size
+    if v_align == _V_TOP:
+        base_shift = -font_size  # anchor is the top of the first line
+    elif v_align == _V_MIDDLE:
+        base_shift = -0.5 * font_size + 0.5 * extra
+    elif v_align == _V_BOTTOM:
+        base_shift = descent + extra  # anchor is the bottom of the last line
+    else:
+        base_shift = 0.0
+    if h_align == 0:
+        x0, x1 = 0.0, est_w
+    elif h_align == 1:
+        x0, x1 = -est_w / 2.0, est_w / 2.0
+    else:
+        x0, x1 = -est_w, 0.0
+    y0, y1 = base_shift - descent - extra, base_shift + font_size
+    pad = 0.1 * font_size
+    x0, x1, y0, y1 = x0 - pad, x1 + pad, y0 - pad, y1 + pad
+
+    theta = math.radians(rotation)
+    cos_t, sin_t = math.cos(theta), math.sin(theta)
+
+    def to_world(lx, ly):
+        return (ax + lx * cos_t - ly * sin_t, ay + lx * sin_t + ly * cos_t)
+
+    bounds = [to_world(x0, y0), to_world(x1, y0), to_world(x1, y1), to_world(x0, y1)]
+    try:
+        ext = ezbbox.extents([entity], fast=True)
+        if ext.has_data:
+            bounds.append((float(ext.extmin.x) * unit_to_out, float(ext.extmin.y) * unit_to_out))
+            bounds.append((float(ext.extmax.x) * unit_to_out, float(ext.extmax.y) * unit_to_out))
+    except Exception:
+        pass
+
+    # SVG draws from the baseline of the first line.
+    bx, by = to_world(0.0, base_shift)
+    return {
+        "kind": "text", "layer": layer_name, "color": color,
+        "x": bx, "y": by, "font_size": font_size, "rotation": rotation,
+        "anchor": anchor, "lines": lines, "bounds": bounds,
+    }
 
 
 def _path_to_svg_d(path_obj, unit_to_out, min_x, max_y, pad, precision):
@@ -473,7 +579,7 @@ def convert(inp, settings, out_dir):
                     "y2": _fmt(map_y(prim["p2"][1]), precision),
                     "fill": "none",
                     "stroke": prim["color"],
-                    "stroke-width": _fmt(prim["stroke"], precision),
+                    "stroke-width": _fmt_positive(prim["stroke"], precision),
                     "stroke-linecap": "round",
                 }
                 if prim["dashes"]:
@@ -486,7 +592,7 @@ def convert(inp, settings, out_dir):
                     "r": _fmt(prim["r"], precision),
                     "fill": "none",
                     "stroke": prim["color"],
-                    "stroke-width": _fmt(prim["stroke"], precision),
+                    "stroke-width": _fmt_positive(prim["stroke"], precision),
                 }
                 if prim["dashes"]:
                     attrs["stroke-dasharray"] = " ".join(_fmt(d, precision) for d in prim["dashes"])
@@ -504,7 +610,7 @@ def convert(inp, settings, out_dir):
                 else:
                     attrs["fill"] = "none"
                     attrs["stroke"] = prim["color"]
-                    attrs["stroke-width"] = _fmt(prim["stroke"], precision)
+                    attrs["stroke-width"] = _fmt_positive(prim["stroke"], precision)
                     attrs["stroke-linecap"] = "round"
                     attrs["stroke-linejoin"] = "round"
                     if prim["dashes"]:
@@ -527,7 +633,7 @@ def convert(inp, settings, out_dir):
                     {
                         "cx": _fmt(map_x(prim["cx"]), precision),
                         "cy": _fmt(map_y(prim["cy"]), precision),
-                        "r": _fmt(prim["r"], precision),
+                        "r": _fmt_positive(prim["r"], precision),
                         "fill": prim["color"],
                         "stroke": "none",
                     },
