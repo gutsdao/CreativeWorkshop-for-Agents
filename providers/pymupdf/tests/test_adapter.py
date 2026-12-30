@@ -2993,6 +2993,10 @@ class CrossStitchTests(AdapterTestCase):
         self.assertGreaterEqual(len(cross_stitch.SIGNS), 40)
 
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_table_of_contents import PdfTableOfContentsTests  # noqa: E402, F401
+
+
 class GrayscaleTests(AdapterTestCase):
     def gray(self, doc, **settings):
         """Convert a document, returning what was reported, the document before and the one after."""
