@@ -84,6 +84,7 @@ CAPABILITY_FIXTURES = {
 }
 
 EXTRA_FIXTURES = {      # when a second input needs more than any file of its type
+    "animation.rig-2d.lottie": {"motion": os.path.join(ROOT, "conformance", "fixtures", "data", "rig-motion.json")},
     "document.generate.photo-calendar": {"events": os.path.join(ROOT, "conformance", "fixtures", "data", "dates.csv")},
     "video.timeline.chapters": {"chapters": os.path.join(ROOT, "conformance", "fixtures", "text", "chapters.txt")},
     "video.timeline.join-continuation": {"following": os.path.join(ROOT, "conformance", "fixtures", "video", "continuation-following.mp4")},
