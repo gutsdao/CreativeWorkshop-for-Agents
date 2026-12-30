@@ -27,3 +27,16 @@ On Windows, use `bin\cw.cmd` instead of `bin/cw`.
   `--export-format all` to embed ready-to-save tab-separated cues and
   frame-indexed switch-layer data directly inside the JSON report under
   `exports`.
+- **Supported language.** Mouth shapes are made for **English speech written in
+  the Latin script** (a-z; accented letters such as `é` are read as their base
+  letter). Decimal digits in any script, such as `7`, Arabic-Indic `٧` or
+  Persian `۷`, are read as English number words. Other Latin-script languages
+  are matched with the English spelling rules, and the report says so in
+  `warnings` when the speech was recognised as another language.
+- **Words it cannot read.** A word with letters from another script, such as
+  Arabic, Persian, Cyrillic or Japanese, is never given guessed mouth shapes.
+  It keeps its own time span as a closed rest mouth (`X`) whose cue and word
+  entry are marked `unknown` / `supported: false`, and the report and the
+  command output list those words in `warnings`. Pass `--on-unsupported error`
+  to stop with an error instead of a warning. The declared range is also
+  written in the report under `supported_range`.

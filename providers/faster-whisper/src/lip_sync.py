@@ -10,13 +10,35 @@ Uses the standard 9-shape Preston Blair / Rhubarb-compatible viseme set:
   F  Puckered rounded lips (OO, UW, W)
   G  Upper teeth on lower lip (F, V); collapses to B when extended_shapes is false
   H  Tongue raised behind upper teeth (L); collapses to C when extended_shapes is false
+
+Supported range: English speech written in the Latin script (a-z, with accents folded),
+plus decimal digits in any script, which are read as English number words. Words with
+letters from any other script are not guessed: they keep their time span as a closed
+rest mouth (X) marked "unknown", and are listed in a warning (or stop the run).
 """
 from __future__ import annotations
 
-import re
 import unicodedata
 
 VALID_EXPORT_FORMATS = ("none", "tsv", "dat", "all")
+VALID_ON_UNSUPPORTED = ("warn", "error")
+
+# The declared supported range, reported in every result.
+SUPPORTED_LANGUAGES = ("en",)
+SUPPORTED_SCRIPTS = ("Latin",)
+SUPPORTED_RANGE = "English speech written in the Latin script, plus decimal digits in any script"
+
+
+class UnsupportedWordsError(ValueError):
+    """Raised when on_unsupported is 'error' and some words are outside the supported range."""
+
+    def __init__(self, words: list[str]):
+        self.words = list(words)
+        listed = ", ".join(repr(w) for w in self.words)
+        super().__init__((
+            f"{len(self.words)} word(s) are outside the supported range ({SUPPORTED_RANGE}): {listed}",
+            "use an English recording, or set on_unsupported to warn to keep these words as a closed rest mouth marked unknown",
+        ))
 
 VISEME_LEGEND = {
     "X": "Closed rest mouth during silence or pauses",
@@ -215,19 +237,11 @@ SINGLE_LATIN = {
     "z": "B",
 }
 
-# Basic non-Latin character-to-viseme lookup for Cyrillic, Arabic/Persian, and Greek.
-NON_LATIN_MAP = {
-    # Cyrillic
-    "а": "D", "я": "D", "о": "E", "ё": "E", "у": "F", "ю": "F",
-    "е": "C", "э": "C", "и": "B", "ы": "B", "й": "B",
-    "п": "A", "б": "A", "м": "A", "ф": "G", "в": "G", "л": "H",
-    # Arabic / Persian
-    "ا": "D", "آ": "D", "أ": "D", "إ": "B", "و": "F", "ي": "B", "ی": "B",
-    "ب": "A", "پ": "A", "م": "A", "ف": "G", "ل": "H", "ه": "C", "ة": "C",
-    # Greek
-    "α": "D", "ε": "C", "η": "B", "ι": "B", "ο": "E", "ω": "E", "υ": "F",
-    "π": "A", "β": "A", "μ": "A", "φ": "G", "λ": "H",
-}
+# Latin letters that Unicode does not split into a base letter and an accent.
+_LATIN_FOLDS = str.maketrans({
+    "ß": "ss", "æ": "ae", "œ": "oe", "ø": "o", "ð": "d", "þ": "th", "ł": "l",
+    "đ": "d", "ħ": "h", "ı": "i", "ŋ": "ng",
+})
 
 _LATIN_VOWELS = frozenset("aeiouy")
 
@@ -255,6 +269,13 @@ def validate_settings(settings: dict) -> dict:
             "use none, tsv, dat or all",
         ))
 
+    on_unsupported = str(settings.get("on_unsupported", "warn")).strip().lower()
+    if on_unsupported not in VALID_ON_UNSUPPORTED:
+        raise ValueError((
+            f"unknown on_unsupported {on_unsupported!r}",
+            "use warn to keep going with a warning, or error to stop",
+        ))
+
     return {
         "language": str(settings.get("language", "auto")).strip().lower(),
         "fps": fps,
@@ -262,6 +283,7 @@ def validate_settings(settings: dict) -> dict:
         "silence_threshold": silence_threshold,
         "extended_shapes": extended_shapes,
         "export_format": export_format,
+        "on_unsupported": on_unsupported,
     }
 
 
@@ -270,17 +292,41 @@ def _strip_accents(text: str) -> str:
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
+def _digit_value(ch: str) -> int | None:
+    """Decimal value of an ASCII or Unicode decimal digit (for example Arabic-Indic ١), else None."""
+    if "0" <= ch <= "9":
+        return ord(ch) - ord("0")
+    try:
+        return unicodedata.decimal(ch)
+    except (TypeError, ValueError):
+        return None
+
+
+def _ascii_digits(token: str) -> str | None:
+    """Return token rewritten with ASCII digits, or None when it is not all decimal digits."""
+    if not token:
+        return None
+    out = []
+    for ch in token:
+        value = _digit_value(ch)
+        if value is None:
+            return None
+        out.append(str(value))
+    return "".join(out)
+
+
 def _expand_digits(token: str) -> list[str]:
-    if not token.isdigit():
+    ascii_token = _ascii_digits(token)
+    if ascii_token is None:
         return [token]
-    value = int(token)
+    value = int(ascii_token)
     if 10 <= value <= 19:
         return [TEENS[value]]
     if 20 <= value <= 99:
         tens_part = TENS[value // 10]
         ones = value % 10
         return [tens_part, DIGIT_WORDS[str(ones)]] if ones else [tens_part]
-    return [DIGIT_WORDS[ch] for ch in token]
+    return [DIGIT_WORDS[ch] for ch in ascii_token]
 
 
 def _collapse(shapes: list[str], extended_shapes: bool) -> list[str]:
@@ -338,22 +384,63 @@ def _latin_word_to_visemes(word: str) -> list[str]:
     return out or ["C"]
 
 
-def _non_latin_word_to_visemes(word: str) -> list[str]:
-    out: list[str] = []
-    fallback_cycle = ("B", "C", "D", "B")
-    for idx, ch in enumerate(word):
-        if ch in NON_LATIN_MAP:
-            out.append(NON_LATIN_MAP[ch])
-        elif ch.isalpha():
-            out.append(fallback_cycle[idx % len(fallback_cycle)])
-    return out or ["C"]
+def _classify_word(text: str) -> tuple[str, list[str]]:
+    """Return (kind, parts) for a word token.
+
+    kind is "supported" with Latin letter / ASCII digit parts, "unsupported" when the
+    word holds letters or symbols outside the supported range, or "empty" when the
+    token is only punctuation.
+    """
+    cleaned = _strip_accents(text).lower().strip().translate(_LATIN_FOLDS)
+    parts: list[str] = []
+    unsupported = False
+    current = ""
+    current_kind = ""
+    for ch in cleaned:
+        digit = _digit_value(ch)
+        if "a" <= ch <= "z":
+            kind, piece = "latin", ch
+        elif digit is not None:
+            kind, piece = "digit", str(digit)
+        elif unicodedata.category(ch)[0] in ("P", "Z") or ch in "'_\u2019":
+            kind, piece = "sep", ""
+        else:
+            kind, piece = "other", ""
+            unsupported = True
+        if kind in ("latin", "digit"):
+            if current and current_kind != kind:
+                parts.append(current)
+                current = ""
+            current += piece
+            current_kind = kind
+        elif current:
+            parts.append(current)
+            current = ""
+            current_kind = ""
+    if current:
+        parts.append(current)
+    if unsupported:
+        return "unsupported", parts
+    if not parts:
+        return "empty", []
+    return "supported", parts
+
+
+def word_support(text: str) -> str:
+    """'supported', 'unsupported' or 'empty' for a word token."""
+    return _classify_word(text)[0]
 
 
 def word_to_visemes(text: str, *, extended_shapes: bool = True) -> list[str]:
-    """Map a spoken word token to an ordered list of Preston Blair / Rhubarb viseme codes."""
-    cleaned = _strip_accents(text).lower().strip()
-    parts = re.findall(r"[a-z]+|\d+|[^\W\d_]+", cleaned)
-    if not parts:
+    """Map a spoken word token to an ordered list of Preston Blair / Rhubarb viseme codes.
+
+    Words outside the supported range (English / Latin script) get no invented shapes;
+    they return a single closed rest shape "X".
+    """
+    kind, parts = _classify_word(text)
+    if kind == "unsupported":
+        return ["X"]
+    if kind == "empty":
         return []
 
     raw: list[str] = []
@@ -361,10 +448,8 @@ def word_to_visemes(text: str, *, extended_shapes: bool = True) -> list[str]:
         if part.isdigit():
             for spoken_num in _expand_digits(part):
                 raw.extend(_latin_word_to_visemes(spoken_num))
-        elif part.isascii() and part.isalpha():
-            raw.extend(_latin_word_to_visemes(part))
         else:
-            raw.extend(_non_latin_word_to_visemes(part))
+            raw.extend(_latin_word_to_visemes(part))
 
     return _collapse(raw, extended_shapes)
 
@@ -396,7 +481,8 @@ def _coalesce(cues: list[dict]) -> list[dict]:
     for cue in cues:
         if cue["end"] <= cue["start"]:
             continue
-        if merged and merged[-1]["viseme"] == cue["viseme"]:
+        if (merged and merged[-1]["viseme"] == cue["viseme"]
+                and bool(merged[-1].get("unknown")) == bool(cue.get("unknown"))):
             merged[-1]["end"] = cue["end"]
         else:
             merged.append(dict(cue))
@@ -410,12 +496,15 @@ def smooth_cues(cues: list[dict], min_hold: float) -> list[dict]:
         return items
 
     changed = True
+    frozen: set[int] = set()
     while changed and len(items) > 1:
         changed = False
         # Pick the shortest cue below min_hold first so smoothing is order-independent.
         short_idx = None
         short_dur = min_hold
         for idx, cue in enumerate(items):
+            if cue.get("unknown") or id(cue) in frozen:
+                continue
             dur = cue["end"] - cue["start"]
             if dur < short_dur - 1e-9:
                 short_dur = dur
@@ -427,10 +516,16 @@ def smooth_cues(cues: list[dict], min_hold: float) -> list[dict]:
         right = items[short_idx + 1] if short_idx + 1 < len(items) else None
         cue = items[short_idx]
 
+        # Unknown spans keep their exact time, so never stretch them over a neighbour.
+        left_ok = left is not None and not left.get("unknown")
+        right_ok = right is not None and not right.get("unknown")
         # Choose neighbor: prefer non-rest neighbor when absorbing a speech shape; otherwise longer neighbor.
-        if left is None:
+        if not left_ok and not right_ok:
+            frozen.add(id(cue))
+            continue
+        if not left_ok:
             right["start"] = cue["start"]
-        elif right is None:
+        elif not right_ok:
             left["end"] = cue["end"]
         else:
             left_dur = left["end"] - left["start"]
@@ -460,8 +555,13 @@ def words_to_cues(
     min_hold: float = 0.04,
     silence_threshold: float = 0.12,
     extended_shapes: bool = True,
+    unsupported_words: list[str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
-    """Convert [(text, start, end)] word timings into smoothed cues and per-word breakdown."""
+    """Convert [(text, start, end)] word timings into smoothed cues and per-word breakdown.
+
+    Words outside the supported range keep their time span as a closed rest mouth (X)
+    marked "unknown"; their text is appended to unsupported_words when given.
+    """
     total_duration = round(max(0.0, float(duration)), 3)
     raw_cues: list[dict] = []
     word_entries: list[dict] = []
@@ -470,9 +570,13 @@ def words_to_cues(
     for text, w_start, w_end in words:
         w_start = round(max(cursor, float(w_start)), 3)
         w_end = round(max(w_start, min(total_duration, float(w_end))), 3) if total_duration > 0 else round(max(w_start, float(w_end)), 3)
+        support = word_support(text)
+        unknown = support == "unsupported"
         visemes = word_to_visemes(text, extended_shapes=extended_shapes)
         if not visemes or w_end <= w_start:
             continue
+        if unknown and unsupported_words is not None:
+            unsupported_words.append(text.strip())
 
         gap = w_start - cursor
         if not raw_cues:
@@ -480,17 +584,26 @@ def words_to_cues(
                 raw_cues.append({"start": 0.0, "end": w_start, "viseme": "X"})
         elif gap >= silence_threshold:
             raw_cues.append({"start": round(cursor, 3), "end": w_start, "viseme": "X"})
+        elif gap > 0.0 and raw_cues[-1].get("unknown"):
+            # Keep an unknown word's span exact instead of stretching it over the gap.
+            raw_cues.append({"start": round(cursor, 3), "end": w_start, "viseme": "X"})
         elif gap > 0.0:
             raw_cues[-1]["end"] = w_start
 
         allocated = _allocate_word_cues(visemes, w_start, w_end)
+        if unknown:
+            for cue in allocated:
+                cue["unknown"] = True
         raw_cues.extend(allocated)
-        word_entries.append({
+        entry = {
             "text": text.strip(),
             "start": w_start,
             "end": w_end,
             "visemes": [c["viseme"] for c in allocated],
-        })
+        }
+        if unknown:
+            entry["supported"] = False
+        word_entries.append(entry)
         cursor = w_end
 
     if not raw_cues:
@@ -534,6 +647,25 @@ def format_moho_dat(cues: list[dict], fps: float) -> str:
     return "\n".join(lines) + "\n"
 
 
+def unsupported_warnings(unsupported: list[str], language: str | None) -> list[str]:
+    """User-facing warnings for words outside the supported range and for non-English speech."""
+    warnings: list[str] = []
+    if unsupported:
+        shown = ", ".join(unsupported[:5]) + (f" and {len(unsupported) - 5} more" if len(unsupported) > 5 else "")
+        count = len(unsupported)
+        noun = "word is" if count == 1 else "words are"
+        warnings.append(
+            f"{count} {noun} outside the supported range ({SUPPORTED_RANGE}) and kept a closed rest mouth "
+            f"marked unknown: {shown}. Set on_unsupported to error to stop instead."
+        )
+    if language and language not in SUPPORTED_LANGUAGES:
+        warnings.append(
+            f"The speech was recognised as {language}, but mouth shapes are only made for English; "
+            "Latin-script words were matched with English spelling rules."
+        )
+    return warnings
+
+
 def build_lip_sync_report(
     words: list[tuple[str, float, float]],
     *,
@@ -547,8 +679,14 @@ def build_lip_sync_report(
     silence_threshold: float = 0.12,
     extended_shapes: bool = True,
     export_format: str = "none",
+    on_unsupported: str = "warn",
 ) -> dict:
-    """Build the complete JSON report for audio.analyze.lip-sync."""
+    """Build the complete JSON report for audio.analyze.lip-sync.
+
+    Raises UnsupportedWordsError when on_unsupported is "error" and a word is outside
+    the supported range.
+    """
+    unsupported: list[str] = []
     cues, word_entries = words_to_cues(
         words,
         duration,
@@ -556,7 +694,10 @@ def build_lip_sync_report(
         min_hold=min_hold,
         silence_threshold=silence_threshold,
         extended_shapes=extended_shapes,
+        unsupported_words=unsupported,
     )
+    if unsupported and on_unsupported == "error":
+        raise UnsupportedWordsError(unsupported)
 
     counts: dict[str, int] = {}
     silence_dur = 0.0
@@ -565,7 +706,9 @@ def build_lip_sync_report(
         v = cue["viseme"]
         counts[v] = counts.get(v, 0) + 1
         seg_dur = cue["end"] - cue["start"]
-        if v == "X":
+        if cue.get("unknown"):
+            speech_dur += seg_dur
+        elif v == "X":
             silence_dur += seg_dur
         else:
             speech_dur += seg_dur
@@ -585,6 +728,12 @@ def build_lip_sync_report(
         "min_hold": min_hold,
         "silence_threshold": silence_threshold,
         "extended_shapes": extended_shapes,
+        "supported_range": {
+            "languages": list(SUPPORTED_LANGUAGES),
+            "scripts": list(SUPPORTED_SCRIPTS),
+            "description": SUPPORTED_RANGE,
+        },
+        "on_unsupported": on_unsupported,
         "viseme_legend": active_legend,
         "cues": cues,
         "words": word_entries,
@@ -594,7 +743,10 @@ def build_lip_sync_report(
             "speech_duration": round(speech_dur, 3),
             "silence_duration": round(silence_dur, 3),
             "viseme_counts": counts,
+            "unsupported_word_count": len(unsupported),
         },
+        "unsupported_words": list(unsupported),
+        "warnings": unsupported_warnings(unsupported, language),
     }
 
     if export_format in ("tsv", "all") or export_format == "dat":

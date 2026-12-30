@@ -429,11 +429,101 @@ class LipSyncPipelineTests(unittest.TestCase):
         self.assertTrue(len(self.ls.word_to_visemes("24")) >= 3)
         self.assertEqual(self.ls.word_to_visemes("..."), [])
 
-    def test_non_latin_scripts_produce_mouth_shapes(self):
-        self.assertIn("A", self.ls.word_to_visemes("мама"))
-        self.assertIn("A", self.ls.word_to_visemes("سلام"))
-        self.assertIn("A", self.ls.word_to_visemes("παρα"))
-        self.assertTrue(len(self.ls.word_to_visemes("こんにちは")) >= 2)
+    def test_non_latin_scripts_are_not_given_guessed_mouth_shapes(self):
+        for word in ("мама", "سلام", "παρα", "こんにちは", "helloسلام"):
+            self.assertEqual(self.ls.word_support(word), "unsupported", word)
+            self.assertEqual(self.ls.word_to_visemes(word), ["X"], word)
+        self.assertEqual(self.ls.word_support("hello,"), "supported")
+        self.assertEqual(self.ls.word_support("don't"), "supported")
+        self.assertEqual(self.ls.word_support("café"), "supported")
+        self.assertEqual(self.ls.word_support("..."), "empty")
+
+    def test_unicode_digits_are_read_like_ascii_digits(self):
+        for digits in ("١", "۱", "१"):  # Arabic-Indic, Persian, Devanagari 1
+            self.assertEqual(self.ls.word_support(digits), "supported", digits)
+            self.assertEqual(self.ls.word_to_visemes(digits), self.ls.word_to_visemes("1"), digits)
+        self.assertEqual(self.ls.word_to_visemes("٢٤"), self.ls.word_to_visemes("24"))
+        self.assertEqual(self.ls.word_to_visemes("۷"), self.ls.word_to_visemes("7"))
+        cues, entries = self.ls.words_to_cues([("١", 0.2, 0.8)], duration=1.0)
+        self.assertEqual(entries[0]["visemes"], self.ls.word_to_visemes("1"))
+
+    def test_mixed_script_transcript_keeps_unknown_words_as_marked_rest(self):
+        # Latin words, Arabic and Persian words, and Arabic-Indic / Persian digits.
+        words = [
+            ("hello", 0.2, 0.7),
+            ("سلام", 0.8, 1.3),          # سلام
+            ("١", 1.4, 1.8),                              # ١
+            ("world", 1.9, 2.4),
+            ("دوست", 2.5, 2.62),          # دوست, short enough that smoothing would merge it
+            ("۲۴", 3.0, 3.6),                        # ۲۴
+        ]
+        report = self.ls.build_lip_sync_report(
+            words, duration=4.0, language="en", language_name="English", language_confidence=0.9,
+            text="hello سلام ١ world دوست ۲۴", min_hold=0.2,
+        )
+        self.assertEqual(report["supported_range"]["languages"], ["en"])
+        self.assertEqual(report["supported_range"]["scripts"], ["Latin"])
+        self.assertEqual(report["on_unsupported"], "warn")
+        entries = {e["text"]: e for e in report["words"]}
+        self.assertEqual(len(report["words"]), 6)
+        for text in ("سلام", "دوست"):
+            self.assertIs(entries[text]["supported"], False, text)
+            self.assertEqual(entries[text]["visemes"], ["X"], text)
+        for text in ("hello", "world", "١", "۲۴"):
+            self.assertNotIn("supported", entries[text], text)
+            self.assertNotEqual(entries[text]["visemes"], ["X"], text)
+        self.assertEqual(entries["١"]["visemes"], self.ls.word_to_visemes("1"))
+        self.assertEqual(entries["۲۴"]["visemes"], self.ls.word_to_visemes("24"))
+
+        unknown = [c for c in report["cues"] if c.get("unknown")]
+        self.assertEqual([(c["start"], c["end"], c["viseme"]) for c in unknown],
+                         [(0.8, 1.3, "X"), (2.5, 2.62, "X")])
+        cues = report["cues"]
+        self.assertEqual(cues[0]["start"], 0.0)
+        self.assertAlmostEqual(cues[-1]["end"], 4.0, places=3)
+        for prev, nxt in zip(cues, cues[1:]):
+            self.assertAlmostEqual(prev["end"], nxt["start"], places=3)
+        self.assertTrue(all(c["viseme"] == "X" or not c.get("unknown") for c in cues))
+
+        self.assertEqual(report["unsupported_words"], ["سلام", "دوست"])
+        self.assertEqual(report["summary"]["unsupported_word_count"], 2)
+        self.assertEqual(len(report["warnings"]), 1)
+        warning = report["warnings"][0]
+        self.assertIn("2 words are outside the supported range", warning)
+        self.assertIn("English speech written in the Latin script", warning)
+        self.assertIn("سلام, دوست", warning)
+        self.assertIn("marked unknown", warning)
+
+    def test_english_only_transcript_has_no_warnings(self):
+        report = self.ls.build_lip_sync_report(
+            [("hello", 0.2, 0.7), ("7", 0.8, 1.2)], duration=1.5,
+            language="en", language_name="English", language_confidence=0.9, text="hello 7",
+        )
+        self.assertEqual(report["warnings"], [])
+        self.assertEqual(report["unsupported_words"], [])
+        self.assertTrue(all("unknown" not in c for c in report["cues"]))
+
+    def test_on_unsupported_error_stops_and_lists_the_words(self):
+        words = [("hello", 0.2, 0.7), ("سلام", 0.8, 1.3), ("١", 1.4, 1.8)]
+        with self.assertRaises(self.ls.UnsupportedWordsError) as caught:
+            self.ls.build_lip_sync_report(
+                words, duration=2.0, language="en", language_name="English", language_confidence=0.9,
+                text="hello", on_unsupported="error",
+            )
+        message, fix = caught.exception.args[0]
+        self.assertIn("سلام", message)
+        self.assertNotIn("'hello'", message)
+        self.assertIn("on_unsupported", fix)
+        # Digits alone never trigger the error.
+        report = self.ls.build_lip_sync_report(
+            [("١", 0.2, 0.7)], duration=1.0, language="en", language_name="English",
+            language_confidence=0.9, text="١", on_unsupported="error",
+        )
+        self.assertEqual(report["warnings"], [])
+        self.assertEqual(self.ls.validate_settings({})["on_unsupported"], "warn")
+        self.assertEqual(self.ls.validate_settings({"on_unsupported": "Error"})["on_unsupported"], "error")
+        with self.assertRaises(ValueError):
+            self.ls.validate_settings({"on_unsupported": "ignore"})
 
     def test_silence_insertion_and_short_gap_bridging(self):
         words = [("hello", 0.5, 1.0), ("world", 1.05, 1.5), ("again", 2.0, 2.5)]
