@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Titles behind people keep the exact colours of full-range video. Blues became slightly weaker before.
+- Setup works from PowerShell 7 on Windows.
+- Finding faces and converting documents work on Windows when the folder has letters outside English, such as `C:\Users\José`.
+
 ## 0.2.0 (2026-12-29)
 
 129 new tools, 25 new ready-made workflows and many fixes. There are now 402 in total: 334 tools and 68 workflows.
@@ -43,7 +49,7 @@
 
 **Good to know**
 
-- **macOS is not fully tested yet.** All tests pass on Linux and Windows. On a Mac with Apple silicon, 54 of 57 tool test suites passed. Removing a passer-by, replacing a sign or screen, and putting a title behind a person can shift colours slightly there, so check the result. Comparing the quality of very small videos can fail.
+- **macOS is not fully tested yet.** All tests pass on Linux and Windows. On a Mac with Apple silicon, 54 of 57 tool test suites passed. When you remove a passer-by who crosses another moving person, check the result: the other person can vanish for a moment. Comparing the quality of very small videos can fail.
 - Setup and the first use of each tool need the internet. After that, tools run offline.
 - Some tools download a model or program the first time: 814 MB for speech to text, about 400 MB for 3D rendering, and about 300 MB each for AI upscaling, splitting songs and voice-overs.
 - The After Effects joint finder still uses a model trained on data licensed for non-commercial research. Read [NOTICE](https://github.com/imagine-art/CreativeWorkshop-for-Agents/blob/main/NOTICE) before using it commercially.
