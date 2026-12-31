@@ -1,10 +1,14 @@
 """Tests for video.analyze.impact-cues on small synthetic clips with known action frames."""
+import gc
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
+from fractions import Fraction
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -175,6 +179,93 @@ class ImpactCues(unittest.TestCase):
         self.assertEqual(len([c for c in report["cues"] if c["kind"] == "impact"]), 2)
         again, _ = self.cues("bounce", {"region": "0.3,0,0.4,1"})
         self.assertEqual(report, again)
+
+    def impact_module(self):
+        src = os.path.dirname(ADAPTER)
+        if src not in sys.path:
+            sys.path.insert(0, src)
+        import impact_cues
+        return impact_cues
+
+    def test_minimum_gap_uses_actual_seconds(self):
+        with tempfile.TemporaryDirectory() as d:
+            bg = background(6)
+            path = save(os.path.join(d, "flashes.avi"),
+                        [view(bg).astype(np.int16) + (120 if i in (15, 20) else 0) for i in range(48)])
+            # At 24 fps the flashes are at 0.625 s and 0.8333 s, only 0.2083 s apart.
+            for gap, expected in ((0.22, [15]), (0.20, [15, 20]), (0.208, [15, 20])):
+                out = os.path.join(d, str(gap))
+                os.mkdir(out)
+                result = run(path, out, {"minimum_gap": gap})
+                self.assertIsInstance(result, tuple, result)
+                report, _ = result
+                self.assertEqual([(c["frame"], c["kind"]) for c in report["cues"]],
+                                 [(f, "flash") for f in expected], (gap, report))
+
+    def test_minimum_gap_with_variable_frame_rate(self):
+        import av
+
+        ic = self.impact_module()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "variable.mkv")
+            now = 0
+            with av.open(path, "w") as container:
+                stream = container.add_stream("ffv1", rate=24)
+                stream.width, stream.height, stream.pix_fmt = 64, 64, "bgr0"
+                stream.time_base = Fraction(1, 1000)
+                stream.codec_context.time_base = Fraction(1, 1000)
+                for i in range(36):
+                    image = np.full((64, 64, 3), 200 if i in (5, 10, 25, 30) else 60, np.uint8)
+                    frame = av.VideoFrame.from_ndarray(image, format="bgr24")
+                    frame.pts, frame.time_base = now, Fraction(1, 1000)
+                    for packet in stream.encode(frame):
+                        container.mux(packet)
+                    now += 10 if 5 <= i < 10 else 100
+                for packet in stream.encode():
+                    container.mux(packet)
+            # Frames 5 and 10 are 0.05 s apart; frames 25 and 30 are 0.5 s apart.
+            report, _ = ic.analyze(path, minimum_gap=0.2, kinds=("flash",))
+            self.assertEqual([c["time"] for c in report["cues"]], [0.5, 2.05, 2.55], report)
+            report, _ = ic.analyze(path, minimum_gap=0.04, kinds=("flash",))
+            self.assertEqual([c["frame"] for c in report["cues"]], [5, 10, 25, 30], report)
+
+    def test_memory_stays_bounded_while_decoding(self):
+        ic = self.impact_module()
+        peaks = []
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "long.avi")
+            side = 256
+            base = np.random.default_rng(8).integers(60, 180, (side, side, 3), dtype=np.uint8)
+            bright = base + 70
+            for n in (8, 48):
+                writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"MJPG"), FPS, (side, side))
+                self.assertTrue(writer.isOpened())
+                try:
+                    for i in range(n):
+                        writer.write(bright if i == n - 3 else base)
+                finally:
+                    writer.release()
+                report, _ = ic.analyze(path)   # warm up
+                self.assertEqual(report["frames"], n)
+                self.assertEqual([(c["frame"], c["kind"]) for c in report["cues"]], [(n - 3, "flash")], report)
+                gc.collect()
+                already = tracemalloc.is_tracing()
+                if not already:
+                    tracemalloc.start()
+                try:
+                    tracemalloc.reset_peak()
+                    before = tracemalloc.get_traced_memory()[0]
+                    ic.analyze(path)
+                    peaks.append(tracemalloc.get_traced_memory()[1] - before)
+                finally:
+                    if not already:
+                        tracemalloc.stop()
+            # Forty more 256 x 256 float32 pictures would retain 10 MiB.
+            self.assertLess(peaks[1] - peaks[0], 3 * 1024 * 1024, peaks)
+            self.assertLess(peaks[1], 12 * 1024 * 1024, peaks)
+            with mock.patch.object(ic, "MAX_FRAMES", 10):
+                with self.assertRaisesRegex(ic.Unreadable, "too long"):
+                    ic.analyze(path)
 
     def test_bad_settings_and_unreadable_input(self):
         with tempfile.TemporaryDirectory() as out:
