@@ -1,0 +1,259 @@
+"""Find frames where visible action peaks, for placing sound effects.
+
+Each pair of neighbouring pictures gives a dense flow. Its median is the camera
+motion; what remains after undoing that motion is subject motion. A subject
+that reverses direction marks an impact, subject motion that stops abruptly
+marks a sudden stop, a sudden jump of the camera marks a whip-pan, and a short
+brightness jump that returns marks a flash. Hard cuts are found and skipped.
+"""
+import math
+
+import cv2
+import numpy as np
+
+SIDE = 256            # pictures are looked at this size on the long side
+MARGIN = 12           # border ignored after undoing camera motion
+KINDS = ("impact", "sudden-stop", "whip-pan", "flash")
+MAX_FRAMES = 36000    # about 20 minutes at 30 fps
+
+
+class Unreadable(ValueError):
+    pass
+
+
+def read_frames(path, region=None):
+    cap = cv2.VideoCapture(path)
+    frames, times = [], []
+    try:
+        cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        fps = fps if math.isfinite(fps) and fps > 0 else 30.0
+        first = None
+        clock = -1.0
+        estimated = False
+        while cap.grab():
+            if len(frames) >= MAX_FRAMES:
+                raise Unreadable("The video is too long for this analysis")
+            stamp = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
+            if first is None:
+                first = stamp
+            now = stamp - first
+            if not math.isfinite(now) or now <= clock:
+                now = 0.0 if not frames else clock + 1 / fps
+                estimated = estimated or len(frames) > 0
+            clock = now
+            ok, frame = cap.retrieve()
+            if not ok:
+                raise Unreadable("A picture in the video could not be decoded")
+            h, w = frame.shape[:2]
+            if min(w, h) < 16:
+                raise Unreadable("Pictures need at least 16 pixels on each side")
+            if region is not None:
+                x, y, rw, rh = region
+                frame = frame[int(y * h):max(int(y * h) + 1, int((y + rh) * h)),
+                              int(x * w):max(int(x * w) + 1, int((x + rw) * w))]
+                if min(frame.shape[:2]) < 16:
+                    raise Unreadable("The chosen region is smaller than 16 pixels on a side")
+            h, w = frame.shape[:2]
+            scale = min(1.0, SIDE / max(w, h))
+            if scale < 1.0:
+                frame = cv2.resize(frame, (max(1, round(w * scale)), max(1, round(h * scale))),
+                                   interpolation=cv2.INTER_AREA)
+            frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32))
+            times.append(now)
+    finally:
+        cap.release()
+    if not frames:
+        raise Unreadable("No readable video frames")
+    return frames, times, fps, estimated
+
+
+def measure(frames):
+    """Per pair of pictures (pair k ends at frame k+1): camera motion, subject motion and change."""
+    h, w = frames[0].shape
+    m = MARGIN if min(h, w) > 4 * MARGIN else 0
+    inner = (slice(m, h - m), slice(m, w - m))
+    out = {k: [] for k in ("g", "energy", "center", "box", "raw", "left", "lum", "level")}
+    for k in range(1, len(frames)):
+        a, b = frames[k - 1], frames[k]
+        if a.shape != b.shape:
+            raise Unreadable("The picture size changes during the video")
+        flow = cv2.calcOpticalFlowFarneback(a, b, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+        g = np.median(flow.reshape(-1, 2), axis=0)
+        moved = cv2.warpAffine(a, np.float32([[1, 0, g[0]], [0, 1, g[1]]]), (w, h),
+                               flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        diff = np.abs(b - moved)[inner]
+        weight = np.clip(diff - 10, 0, None)
+        total = float(weight.sum())
+        center, box = None, None
+        if total > 0:
+            ys, xs = np.nonzero(weight)
+            vals = weight[ys, xs]
+            center = np.array([float((xs * vals).sum() / total) + m, float((ys * vals).sum() / total) + m])
+            strong = diff > 12
+            if strong.any():
+                sy, sx = np.nonzero(strong)
+                box = (int(sx.min()) + m, int(sy.min()) + m, int(sx.max()) + m, int(sy.max()) + m)
+        raw = np.abs(b - a)[inner]
+        out["g"].append(g)
+        out["energy"].append(total / diff.size)
+        out["center"].append(center)
+        out["box"].append(box)
+        out["raw"].append(float(raw.mean()))
+        out["left"].append(float((diff > 30).mean()) / max(float((raw > 30).mean()), 1e-6))
+        out["lum"].append(float(b.mean() - a.mean()))
+        out["level"].append(float(b[inner].mean()))
+    return {k: (np.array(v) if k not in ("center", "box", "g") else v) for k, v in out.items()}, (w, h)
+
+
+def robust_limit(values, k):
+    values = np.asarray(values, dtype=float)
+    if not len(values):
+        return 0.0
+    middle = np.median(values)
+    spread = np.median(np.abs(values - middle)) * 1.4826
+    return float(middle + k * spread)
+
+
+def find_breaks(frames, s):
+    """Pairs that are hard cuts or flashes. Pair k is between frames k and k+1."""
+    n = len(s["raw"])
+    cuts, flashes = set(), {}
+    level = [float(frames[0].mean())] + list(s["level"])
+    for k in range(n):
+        unexplained = s["raw"][k] > 6 and s["left"][k] > 0.5 and (s["raw"][k] > 12 or s["left"][k] > 0.9)
+        if not unexplained:
+            continue
+        # A flash or a cut? After a flash the picture returns to what it was.
+        def alike(i, j):
+            return (0 <= i < len(frames) and j < len(frames)
+                    and np.abs(frames[j] - frames[i]).mean() < 0.35 * s["raw"][k])
+        if any(alike(k, a) for a in (k + 2, k + 3)):
+            flashes[k] = max(abs(s["lum"][k]), 0.5 * s["raw"][k])
+        elif k - 1 in flashes and alike(k - 1, k + 1):
+            continue   # the picture coming back after a flash is not a cut
+        else:
+            cuts.add(k)
+    return cuts, flashes
+
+
+def subject_velocity(s, k):
+    c0, c1 = s["center"][k - 1], s["center"][k]
+    if k < 1 or c0 is None or c1 is None or s["energy"][k] < 0.01 or s["energy"][k - 1] < 0.01:
+        return np.zeros(2)
+    return c1 - c0
+
+
+def analyze(path, sensitivity=0.5, minimum_gap=0.2, kinds=KINDS, region=None):
+    frames, times, fps, estimated = read_frames(path, region)
+    warnings = []
+    n = len(frames)
+    report = {"frames": n, "fps": round(fps, 3), "duration": round(times[-1] + 1 / fps, 3),
+              "estimated_timing": estimated, "cues": [], "scene_cuts": [], "warnings": warnings}
+    if n < 4:
+        warnings.append("The video has fewer than 4 pictures, too few to find action peaks.")
+        return report, None
+    s, (w, h) = measure(frames)
+    pairs = n - 1
+    cuts, flashes = find_breaks(frames, s)
+    report["scene_cuts"] = [k + 1 for k in sorted(cuts)]
+    skip = set()
+    for c in cuts:
+        skip.update({c - 1, c, c + 1, c + 2})
+    for f in flashes:
+        skip.update({f - 1, f, f + 1, f + 2})
+
+    # sensitivity 0 -> strict (k=8), 1 -> loose (k=3)
+    strict = 8.0 - 5.0 * float(sensitivity)
+    E = s["energy"]
+    moving = E > 0.01
+    cands = []   # (frame, kind, score, pair)
+
+    # Impacts: the subject moves one way, then the opposite way.
+    rev = np.zeros(pairs)
+    for k in range(1, pairs - 1):
+        before = subject_velocity(s, k)
+        # The turning pair itself can be slow, so look one or two pairs ahead.
+        after = max((subject_velocity(s, j) for j in (k + 1, k + 2) if j < pairs),
+                    key=lambda v: -float(np.dot(before, v)))
+        nb = np.linalg.norm(before)
+        if nb > 1.5 and np.linalg.norm(after) > 1.0 and max(E[k], E[min(k + 1, pairs - 1)]) > 0.03:
+            rev[k] = max(0.0, -float(np.dot(before, after)) / nb)
+    limit = max(6.0, robust_limit(rev, strict))
+    for k in range(1, pairs - 1):
+        if rev[k] >= limit and k not in skip and not ({k - 1, k + 1} & cuts):
+            cands.append((k, "impact", rev[k] / limit, k))
+
+    # Sudden stops: subject motion that was going on ends abruptly and stays still.
+    stop = np.zeros(pairs)
+    for k in range(3, pairs):
+        if E[k] > 0.25 * E[k - 1]:
+            continue
+        before = E[k - 3:k]
+        after = E[k:min(pairs, k + 3)]
+        if (before > 0.02).sum() >= 2 and (after < 0.25 * before.min()).all():
+            stop[k] = float(before.min() - after.max())
+    for k in range(3, pairs):
+        if stop[k] > 0.02 and k not in skip and (k - 1) not in cuts:
+            # ignore when the stop is really a cut or flash boundary
+            cands.append((k - 1, "sudden-stop", min(3.0, stop[k] / 0.05), k))
+
+    # Whip-pans: the camera motion jumps suddenly.
+    G = np.array(s["g"])
+    gs = np.linalg.norm(G, axis=1)
+    acc = np.zeros(pairs)
+    for k in range(1, pairs):
+        acc[k] = np.linalg.norm(G[k] - G[k - 1])
+    acc[0] = gs[0]
+    glimit = max(2.0, robust_limit(acc, strict))
+    k = 0
+    while k < pairs:
+        if acc[k] >= glimit and gs[k] >= 2.0 and k not in cuts and (k - 1) not in cuts:
+            end = k
+            while end + 1 < pairs and gs[end + 1] >= 0.5 * gs[k]:
+                end += 1
+            cands.append((k + 1, "whip-pan", acc[k] / glimit, k))
+            k = end + 1
+        else:
+            k += 1
+
+    for k, strength in flashes.items():
+        cands.append((k + 1, "flash", max(1.0, strength / 20.0), k))
+
+    # Keep only chosen kinds, then thin out neighbours closer than the minimum gap.
+    gap = max(1, int(round(float(minimum_gap) * fps)))
+    chosen = [c for c in cands if c[1] in kinds]
+    chosen.sort(key=lambda c: -c[2])
+    kept = []
+    for c in chosen:
+        if all(abs(c[0] - o[0]) >= gap for o in kept):
+            kept.append(c)
+    kept.sort(key=lambda c: c[0])
+
+    top = max([c[2] for c in kept], default=1.0)
+    cues = []
+    for frame, kind, score, pair in kept:
+        cue = {"frame": int(frame), "time": round(float(times[frame]), 3),
+               "intensity": round(float(min(1.0, 0.5 + 0.5 * (score - 1.0) / max(top - 1.0, 1e-6))), 3),
+               "kind": kind}
+        box = s["box"][pair] if kind in ("impact", "sudden-stop") else None
+        if box is not None:
+            x0, y0, x1, y1 = box
+            cue["region"] = [round(x0 / w, 3), round(y0 / h, 3), round((x1 - x0 + 1) / w, 3), round((y1 - y0 + 1) / h, 3)]
+        cues.append(cue)
+    report["cues"] = cues
+    if not moving.any() and not flashes and not (gs > 2).any():
+        warnings.append("The picture hardly changes, so there is no visible action to mark.")
+    elif not cues:
+        warnings.append("No action peaks stood out. Raise sensitivity to catch weaker ones.")
+    if cuts:
+        warnings.append(f"{len(cuts)} hard scene cut(s) were skipped; cuts are listed under scene_cuts, not as cues.")
+    if estimated:
+        warnings.append("The file has no steady clock, so times are estimated from the frame rate.")
+    curves = {"energy": E, "camera": gs, "reversal": rev, "stop": stop}
+    return report, curves
+
+
+def labels(cues):
+    """Audacity label track: start, end and text, separated by tabs."""
+    return "".join(f"{c['time']:.6f}\t{c['time']:.6f}\t{c['kind']}\n" for c in cues)

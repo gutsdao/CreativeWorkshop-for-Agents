@@ -1,0 +1,197 @@
+"""Tests for video.analyze.impact-cues on small synthetic clips with known action frames."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import cv2
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ADAPTER = os.path.join(os.path.dirname(HERE), "src", "adapter.py")
+W, H, FPS = 320, 240, 24
+
+
+def background(seed):
+    rng = np.random.default_rng(seed)
+    base = rng.integers(60, 190, (H // 4 + 2, W // 4 + 2, 3), dtype=np.uint8)
+    return cv2.resize(base, (2 * W, 2 * H), interpolation=cv2.INTER_CUBIC)
+
+
+def view(bg, ox=0):
+    return bg[H // 2:H // 2 + H, W // 2 + ox:W // 2 + ox + W].copy()
+
+
+def ball(img, x, y):
+    cv2.circle(img, (int(round(x)), int(round(y))), 12, (30, 30, 220), -1, cv2.LINE_AA)
+
+
+def save(path, frames):
+    writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"MJPG"), FPS, (W, H))
+    for f in frames:
+        writer.write(np.clip(f, 0, 255).astype(np.uint8))
+    writer.release()
+    return path
+
+
+def bouncing(path, hits=(30, 52), n=72):
+    bg, frames, ys = background(1), [], []
+    ends = [0] + list(hits) + [n]
+    for k in range(len(ends) - 1):
+        a, e = ends[k], ends[k + 1]
+        for i in range(a, e):
+            t = (i - a) / (e - a)
+            ys.append(30 + 160 * t * t if k == 0 else 190 - 110 * 4 * t * (1 - t))
+    for y in ys:
+        f = view(bg)
+        ball(f, 160, y)
+        frames.append(f)
+    return save(path, frames)
+
+
+def stopping(path, stop=36, n=64):
+    bg, frames = background(2), []
+    for i in range(n):
+        f = view(bg)
+        x = 30 + 6 * min(i, stop)
+        cv2.rectangle(f, (x, 100), (x + 40, 140), (220, 60, 30), -1)
+        frames.append(f)
+    return save(path, frames)
+
+
+def whip(path, start=30, n=64):
+    bg, frames = background(3), []
+    for i in range(n):
+        frames.append(view(bg, 0 if i < start else min(i - start + 1, 4) * 14))
+    return save(path, frames)
+
+
+def cut(path, at=30, n=60):
+    a, b, frames = background(4), background(9), []
+    for i in range(n):
+        if i < at:
+            f = view(a)
+            ball(f, 60 + 2 * i, 120)
+        else:
+            f = view(b, 4)
+            cv2.rectangle(f, (200 - 2 * (i - at), 60), (240 - 2 * (i - at), 100), (20, 200, 200), -1)
+        frames.append(f)
+    return save(path, frames)
+
+
+def flash(path, at=24, n=48):
+    bg = background(6)
+    return save(path, [view(bg).astype(np.int16) + (120 if i == at else 0) for i in range(n)])
+
+
+def static(path, n=48):
+    bg, rng, frames = background(5), np.random.default_rng(15), []
+    for _ in range(n):
+        frames.append(view(bg).astype(np.int16) + rng.integers(-2, 3, (H, W, 3)))
+    return save(path, frames)
+
+
+def run(path, out, settings=None):
+    request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+        "capability": "video.analyze.impact-cues@1", "inputs": {"video": {"path": path}},
+        "settings": settings or {}, "output_dir": out}}
+    reply = json.loads(subprocess.run([sys.executable, "-I", ADAPTER], input=json.dumps(request) + "\n",
+                                      capture_output=True, text=True, check=True).stdout)
+    if "result" not in reply:
+        return reply
+    with open(reply["result"]["outputs"]["cues"]["path"], encoding="utf-8") as f:
+        report = json.load(f)
+    with open(reply["result"]["outputs"]["labels"]["path"], encoding="utf-8") as f:
+        return report, f.read()
+
+
+class ImpactCues(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        d = cls.tmp.name
+        cls.clips = {"bounce": bouncing(os.path.join(d, "bounce.avi")), "stop": stopping(os.path.join(d, "stop.avi")),
+                     "whip": whip(os.path.join(d, "whip.avi")), "cut": cut(os.path.join(d, "cut.avi")),
+                     "flash": flash(os.path.join(d, "flash.avi")), "static": static(os.path.join(d, "static.avi"))}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def cues(self, name, settings=None):
+        with tempfile.TemporaryDirectory() as out:
+            result = run(self.clips[name], out, settings)
+        self.assertIsInstance(result, tuple, result)
+        return result
+
+    def test_bouncing_ball_impacts(self):
+        report, labels = self.cues("bounce")
+        impacts = [c["frame"] for c in report["cues"] if c["kind"] == "impact"]
+        self.assertEqual(len(impacts), 2, report["cues"])
+        self.assertLessEqual(abs(impacts[0] - 30), 2)
+        self.assertLessEqual(abs(impacts[1] - 52), 2)
+        self.assertAlmostEqual(report["cues"][0]["time"], impacts[0] / FPS, places=2)
+        self.assertEqual(len(labels.strip().splitlines()), len(report["cues"]))
+        start, end, kind = labels.splitlines()[0].split("\t")
+        self.assertEqual(start, end)
+        self.assertEqual(kind, report["cues"][0]["kind"])
+        for c in report["cues"]:
+            self.assertTrue(0 <= c["intensity"] <= 1)
+            self.assertEqual(len(c["region"]), 4)
+
+    def test_sudden_stop(self):
+        report, _ = self.cues("stop")
+        stops = [c["frame"] for c in report["cues"] if c["kind"] == "sudden-stop"]
+        self.assertEqual(len(stops), 1, report["cues"])
+        self.assertLessEqual(abs(stops[0] - 36), 2)
+
+    def test_whip_pan(self):
+        report, _ = self.cues("whip")
+        self.assertEqual([c["kind"] for c in report["cues"]], ["whip-pan"], report["cues"])
+        self.assertLessEqual(abs(report["cues"][0]["frame"] - 30), 2)
+
+    def test_scene_cut_is_not_a_cue(self):
+        report, _ = self.cues("cut")
+        self.assertEqual(report["cues"], [])
+        self.assertEqual(report["scene_cuts"], [30])
+
+    def test_flash_and_its_return(self):
+        report, _ = self.cues("flash")
+        self.assertEqual([(c["frame"], c["kind"]) for c in report["cues"]], [(24, "flash")])
+        self.assertEqual(report["scene_cuts"], [])
+
+    def test_static_clip_has_no_cues(self):
+        report, labels = self.cues("static")
+        self.assertEqual(report["cues"], [])
+        self.assertEqual(labels, "")
+        self.assertTrue(any("hardly changes" in w for w in report["warnings"]))
+
+    def test_kinds_gap_region_and_determinism(self):
+        report, _ = self.cues("bounce", {"kinds": "whip-pan"})
+        self.assertEqual(report["cues"], [])
+        report, _ = self.cues("bounce", {"region": "0.3,0,0.4,1"})
+        self.assertEqual(len([c for c in report["cues"] if c["kind"] == "impact"]), 2)
+        again, _ = self.cues("bounce", {"region": "0.3,0,0.4,1"})
+        self.assertEqual(report, again)
+
+    def test_bad_settings_and_unreadable_input(self):
+        with tempfile.TemporaryDirectory() as out:
+            for settings in ({"kinds": "boom"}, {"region": "0.5,0.5,0.8,0.2"}, {"region": "a,b"}):
+                reply = run(self.clips["bounce"], out, settings)
+                self.assertEqual(reply["error"]["data"]["code"], "setting.invalid", reply)
+            junk = os.path.join(out, "junk.mp4")
+            with open(junk, "wb") as f:
+                f.write(b"not a video")
+            reply = run(junk, out)
+            self.assertEqual(reply["error"]["data"]["code"], "input.unreadable", reply)
+            short = os.path.join(out, "short.avi")
+            save(short, [view(background(7))] * 2)
+            report, _ = run(short, out)
+            self.assertEqual(report["cues"], [])
+            self.assertTrue(any("fewer than 4" in w for w in report["warnings"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
