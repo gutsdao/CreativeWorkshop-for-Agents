@@ -26,9 +26,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run 
 import bidi_runs  # noqa: E402
 import combine_layout  # noqa: E402
 import font_changes  # noqa: E402
+import glyph_sheet  # noqa: E402
+import edit_metrics  # noqa: E402
 import icon_font  # noqa: E402
 import inspect_kerning  # noqa: E402
 import web_ranges  # noqa: E402
+import path_simplify  # noqa: E402
+import path_offset  # noqa: E402
 
 PROVIDER = "fonttools"
 
@@ -693,11 +697,13 @@ HANDLERS = {
     "font.convert.desktop": convert_desktop,
     "font.convert.outlines": convert_outlines,
     "font.convert.glyphs-to-svg": glyphs_to_svg,
+    "font.edit.metrics": edit_metrics.edit_metrics,
     "font.edit.rename": edit_rename,
     "font.inspect.coverage": inspect_coverage,
     "font.inspect.kerning": inspect_kerning.inspect,
     "font.inspect.metadata": inspect_metadata,
     "font.inspect.compare": inspect_compare,
+    "font.inspect.glyph-sheet": glyph_sheet.render_glyph_sheet,
     "font.instance.static": instance_static,
     "font.merge.combine": merge_combine,
     "font.subset.characters": subset_characters,
@@ -713,6 +719,12 @@ def invoke(params):
     cap = params["capability"].split("@")[0]
     if cap == "vector.convert.icon-font":
         return {"outputs": convert_icon_font(params["inputs"], params.get("settings") or {}, params["output_dir"])}
+    if cap == "vector.path.simplify":
+        inputs = params["inputs"]
+        return {"outputs": path_simplify.write(inputs["vector"]["path"], params.get("settings") or {}, params["output_dir"])}
+    if cap == "vector.path.offset":
+        inputs = params["inputs"]
+        return {"outputs": path_offset.write(inputs["vector"]["path"], params.get("settings") or {}, params["output_dir"])}
     if cap not in HANDLERS:
         raise LookupError(cap)
     inputs = params["inputs"]
@@ -727,7 +739,7 @@ def invoke(params):
 
 def describe(_params):
     return {"provider": PROVIDER, "upstream_version": fontTools.__version__,
-            "bindings": [f"{k}@1" for k in [*HANDLERS, "vector.convert.icon-font"]]}
+            "bindings": [f"{k}@1" for k in [*HANDLERS, "vector.convert.icon-font", "vector.path.simplify", "vector.path.offset"]]}
 
 
 METHODS = {"describe": describe, "invoke": invoke}
