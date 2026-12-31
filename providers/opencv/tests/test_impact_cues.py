@@ -32,8 +32,8 @@ def ball(img, x, y):
     cv2.circle(img, (int(round(x)), int(round(y))), 12, (30, 30, 220), -1, cv2.LINE_AA)
 
 
-def save(path, frames):
-    writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"MJPG"), FPS, (W, H))
+def save(path, frames, fps=FPS):
+    writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"MJPG"), fps, (W, H))
     for f in frames:
         writer.write(np.clip(f, 0, 255).astype(np.uint8))
     writer.release()
@@ -186,6 +186,18 @@ class ImpactCues(unittest.TestCase):
             sys.path.insert(0, src)
         import impact_cues
         return impact_cues
+
+    def test_double_frame_flash_and_exact_gap(self):
+        ic = self.impact_module()
+        bg = background(6)
+        with tempfile.TemporaryDirectory() as folder:
+            for fps, bright, expected in [(24, (24, 25), [24]), (25, (20, 25), [20, 25]), (30, (24, 30), [24, 30])]:
+                with self.subTest(fps=fps):
+                    path = save(os.path.join(folder, "timing.avi"),
+                                [view(bg).astype(np.int16) + (120 if i in bright else 0) for i in range(50)], fps=fps)
+                    report, _ = ic.analyze(path, minimum_gap=0.2, kinds=["flash"])
+                    self.assertEqual(report["scene_cuts"], [])
+                    self.assertEqual([cue["frame"] for cue in report["cues"]], expected)
 
     def test_minimum_gap_uses_actual_seconds(self):
         with tempfile.TemporaryDirectory() as d:

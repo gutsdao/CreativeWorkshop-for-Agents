@@ -131,7 +131,7 @@ def find_break(k, frames, count, s, cuts, flashes):
                 and np.abs(frames[j] - frames[i]).mean() < 0.35 * s["raw"][k])
     if any(alike(k, a) for a in (k + 2, k + 3)):
         flashes[k] = max(abs(s["lum"][k]), 0.5 * s["raw"][k])
-    elif k - 1 in flashes and alike(k - 1, k + 1):
+    elif any(start in flashes and alike(start, k + 1) for start in (k - 1, k - 2)):
         return   # the picture coming back after a flash is not a cut
     else:
         cuts.add(k)
@@ -152,13 +152,13 @@ def scan(path, region=None):
         count = len(times)
         while next_pair < count - 1:
             k = next_pair
-            # Pair k looks ahead to frame k+3 and back to frame k-1.
+            # Pair k looks ahead to frame k+3 and back to frame k-2.
             if not final and k + 3 >= count:
                 break
             find_break(k, window, count, out, cuts, flashes)
             next_pair += 1
         for i in list(window):
-            if i < next_pair - 1 and i != count - 1:
+            if i < next_pair - 2 and i != count - 1:
                 del window[i]
 
     with closing(iter_frames(path, region)) as stream:
@@ -278,7 +278,9 @@ def analyze(path, sensitivity=0.5, minimum_gap=0.2, kinds=KINDS, region=None):
         cands.append((k + 1, "flash", max(1.0, strength / 20.0), k))
 
     # Keep only chosen kinds, then thin out neighbours closer than the minimum gap.
-    gap = float(minimum_gap)
+    # A gap exactly on the boundary can round down when timestamps are
+    # subtracted (1.0 - 0.8, for instance). Allow a nanosecond of roundoff.
+    gap = max(0.0, float(minimum_gap) - 1e-9)
     chosen = [c for c in cands if c[1] in kinds]
     chosen.sort(key=lambda c: -c[2])
     kept = []
