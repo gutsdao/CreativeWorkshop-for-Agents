@@ -2266,22 +2266,53 @@ class KeyframeInterpolate(unittest.TestCase):
             "print(json.dumps({'peak': peak}))\n"
         )
         if sys.platform == "win32":
+            import textwrap
             child = (
                 "import sys, json, ctypes\n"
                 "from ctypes import wintypes\n"
                 "sys.path.insert(0, sys.argv[1])\n"
                 "import inbetween\n"
                 "inbetween.interpolate(sys.argv[2], {}, sys.argv[3])\n"
-                "class PMC(ctypes.Structure):\n"
-                "    _fields_ = [('cb', wintypes.DWORD), ('PageFaultCount', wintypes.DWORD),\n"
-                "               ('PeakWorkingSetSize', ctypes.c_size_t), ('WorkingSetSize', ctypes.c_size_t),\n"
-                "               ('a', ctypes.c_size_t), ('b', ctypes.c_size_t), ('c', ctypes.c_size_t),\n"
-                "               ('d', ctypes.c_size_t), ('e', ctypes.c_size_t), ('f', ctypes.c_size_t)]\n"
-                "pmc = PMC(); pmc.cb = ctypes.sizeof(PMC)\n"
-                "ctypes.windll.kernel32.GetCurrentProcess.restype = wintypes.HANDLE\n"
-                "ok = ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.windll.kernel32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb)\n"
-                "print(json.dumps({'peak': pmc.PeakWorkingSetSize if ok else 0}))\n"
-            )
+            ) + textwrap.dedent("""\
+                class PMC(ctypes.Structure):
+                    _fields_ = [
+                        ("cb", wintypes.DWORD),
+                        ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t),
+                    ]
+
+                result = {"peak": 0, "reason": ""}
+                try:
+                    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                    get_memory = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+                    if get_memory is None:
+                        get_memory = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+                    current = kernel32.GetCurrentProcess
+                    current.argtypes = []
+                    current.restype = wintypes.HANDLE
+                    # The current-process pseudo handle is (HANDLE)-1. Without argtypes, ctypes
+                    # tries to pass it as a 32-bit C long on Windows and raises OverflowError.
+                    get_memory.argtypes = [wintypes.HANDLE, ctypes.POINTER(PMC), wintypes.DWORD]
+                    get_memory.restype = wintypes.BOOL
+                    pmc = PMC()
+                    pmc.cb = ctypes.sizeof(PMC)
+                    if get_memory(current(), ctypes.byref(pmc), pmc.cb):
+                        result["peak"] = int(pmc.PeakWorkingSetSize)
+                        if not result["peak"]:
+                            result["reason"] = "Windows returned a zero peak working set"
+                    else:
+                        result["reason"] = "Windows GetProcessMemoryInfo failed: " + ctypes.FormatError(ctypes.get_last_error())
+                except (AttributeError, OSError) as exc:
+                    result["reason"] = "Windows memory measurement API is unavailable: " + str(exc)
+                print(json.dumps(result))
+                """)
         solid = np.full((360, 640, 3), (90, 140, 200), np.uint8)
 
         def peak_for(count):
@@ -2289,15 +2320,22 @@ class KeyframeInterpolate(unittest.TestCase):
             out = tempfile.mkdtemp(dir=self.dir)
             proc = subprocess.run(
                 [sys.executable, "-c", child, os.path.dirname(ADAPTER), zpath, out],
-                capture_output=True, text=True, check=True,
+                capture_output=True, encoding="utf-8", errors="replace", timeout=120,
+            )
+            self.assertEqual(
+                proc.returncode, 0,
+                f"memory measurement subprocess failed for {count} keys:\n{proc.stdout}\n{proc.stderr}",
             )
             self.assertTrue(os.path.isfile(os.path.join(out, "frames.zip")))
-            return json.loads(proc.stdout.strip().splitlines()[-1])["peak"]
+            result = json.loads(proc.stdout.strip().splitlines()[-1])
+            if not result["peak"] and result.get("reason"):
+                self.skipTest(result["reason"])
+            return result["peak"]
 
         peak_small = peak_for(2)
         peak_long = peak_for(50)
         if not peak_small or not peak_long:
-            self.skipTest("peak memory is not measurable on this platform")
+            self.fail("peak memory measurement returned no value")
         mib = 1024 * 1024
         # Before streaming, 50 keys peaked around 418 MiB versus 72 MiB for 2 keys.
         self.assertLess(
