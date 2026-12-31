@@ -1,4 +1,4 @@
-"""ThorVG provider: speaks provider-protocol@1 renders Lottie animations to frames, converts them, and exports 2D rigs to Lottie."""
+"""ThorVG provider: speaks provider-protocol@1 renders Lottie animations to frames, converts and edits them, and exports 2D rigs to Lottie."""
 import io
 import json
 import os
@@ -11,6 +11,7 @@ from PIL import Image, ImageColor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lottie_convert  # noqa: E402
+import lottie_edit  # noqa: E402
 import lottie_file  # noqa: E402
 import rig_lottie  # noqa: E402
 from lottie_file import Stop  # noqa: E402
@@ -102,6 +103,7 @@ def _export_rig_lottie(inputs, settings, out_dir):
 HANDLERS = {
     "animation.render.frames": lambda inputs, settings, out_dir: render_frames(inputs["animation"]["path"], settings, out_dir),
     "animation.lottie.convert": lambda inputs, settings, out_dir: lottie_convert.convert(inputs["animation"]["path"], settings, out_dir),
+    "animation.lottie.edit": lambda inputs, settings, out_dir: lottie_edit.edit(inputs["animation"]["path"], settings, out_dir),
     "animation.rig-2d.lottie": _export_rig_lottie,
 }
 
