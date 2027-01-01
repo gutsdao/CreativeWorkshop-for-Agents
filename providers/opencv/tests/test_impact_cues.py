@@ -217,14 +217,15 @@ class ImpactCues(unittest.TestCase):
                     self.assertEqual([cue["frame"] for cue in report["cues"]], flashes)
 
     def test_new_scene_after_a_partial_flash_return_is_a_cut(self):
-        scene = np.full((H, W, 3), 80, dtype=np.uint8)
-        scene[:, :3 * W // 4] = 40
-        frames = [np.full_like(scene, v) for v in [60] * 10 + [200, 95]]
-        with tempfile.TemporaryDirectory() as folder:
-            path = save(os.path.join(folder, "cut.avi"), frames + [scene] * 7)
-            report, _ = self.impact_module().analyze(path, minimum_gap=0, kinds=["flash"])
-        self.assertEqual(report["scene_cuts"], [12])
-        self.assertEqual([cue["frame"] for cue in report["cues"]], [10])
+        for fade, contrast in [(95, 20), (115, 35)]:
+            with self.subTest(fade=fade), tempfile.TemporaryDirectory() as folder:
+                scene = np.full((H, W, 3), 60 + contrast, dtype=np.uint8)
+                scene[:, :3 * W // 4] = 60 - contrast
+                frames = [np.full_like(scene, v) for v in [60] * 10 + [200, fade]]
+                path = save(os.path.join(folder, "cut.avi"), frames + [scene] * 7)
+                report, _ = self.impact_module().analyze(path, minimum_gap=0, kinds=["flash"])
+                self.assertEqual(report["scene_cuts"], [12])
+                self.assertEqual([cue["frame"] for cue in report["cues"]], [10])
 
     def test_minimum_gap_uses_actual_seconds(self):
         with tempfile.TemporaryDirectory() as d:
