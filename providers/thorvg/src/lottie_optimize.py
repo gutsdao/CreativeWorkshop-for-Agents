@@ -195,7 +195,20 @@ def _count_layers(lottie):
 
 def _drop_hidden(lottie):
     for layers in _layer_lists(lottie):
-        layers[:] = [layer for layer in layers if not (isinstance(layer, dict) and layer.get("hd") is True)]
+        # A hidden layer can still position a visible child, including through other parents.
+        indexed = {layer["ind"]: layer for layer in layers
+                   if isinstance(layer, dict) and isinstance(layer.get("ind"), int)}
+        needed = set()
+        for layer in layers:
+            if not isinstance(layer, dict) or layer.get("hd") is True:
+                continue
+            parent = layer.get("parent")
+            while isinstance(parent, int) and parent in indexed and parent not in needed:
+                needed.add(parent)
+                parent = indexed[parent].get("parent")
+        layers[:] = [layer for layer in layers
+                     if not isinstance(layer, dict) or layer.get("hd") is not True
+                     or (isinstance(layer.get("ind"), int) and layer["ind"] in needed)]
     _drop_hidden_shapes(lottie)
 
 

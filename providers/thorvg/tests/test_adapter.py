@@ -558,6 +558,15 @@ class OptimizeTests(unittest.TestCase):
         self.assertEqual(coarse["layers"][0]["ks"]["p"]["k"], [50.1, 26])
         self.assertIsInstance(coarse["layers"][0]["ks"]["p"]["k"][1], int)
 
+    def test_hidden_parents_still_position_a_visible_child(self):
+        grandparent = _layer(3, _still([20, 0]), ind=1, hd=True)
+        parent = _layer(3, _still([10, 0]), ind=2, parent=1, hd=True)
+        child = dict(_square(_still([20, 25])), ind=3, parent=2)
+        unused = _layer(3, ind=4, hd=True)
+        result, _, output, path = self.optimize(_lottie(grandparent, parent, child, unused))
+        self.assertEqual([layer["ind"] for layer in result["layers"]], [1, 2, 3])
+        self.assertEqual(self.frames(path), self.frames(output["path"]))
+
     def test_hidden_layers_and_the_assets_only_they_used_are_removed(self):
         shown_picture = {"id": "shown", "w": 40, "h": 40, "p": _data_uri(_png((0, 0, 255))), "e": 1}
         hidden_picture = {"id": "hidden-pic", "w": 40, "h": 40, "p": _data_uri(_png((0, 255, 0))), "e": 1}
