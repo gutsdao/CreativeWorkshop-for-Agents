@@ -127,6 +127,13 @@ def js_string(text):
     return json.dumps(text, ensure_ascii=False)
 
 
+def style_declares(css, prop):
+    for declaration in tinycss2.parse_declaration_list(css, skip_comments=True, skip_whitespace=True):
+        if declaration.type == "declaration" and declaration.lower_name == prop:
+            return True
+    return False
+
+
 def style_object(css, current_color, typescript=False):
     """An inline style as a JSX object, such as style={{ strokeWidth: "2" }}."""
     entries = []
@@ -188,20 +195,28 @@ class Writer:
     def attributes(self, node, root):
         written = []
         has_size = {"width": False, "height": False}
+        has_fill = False
         for index in range(node.attributes.length):
             attr = node.attributes.item(index)
             name = attribute_name(attr)
             value = attr.value
             if attr.name == "style":
+                if root and style_declares(value, "fill"):
+                    has_fill = True
                 written.append(style_object(value, self.current_color, self.typescript))
                 continue
-            if self.current_color and (attr.localName or attr.name) in PAINTS and paintable(value):
+            local = attr.localName or attr.name
+            if root and local == "fill":
+                has_fill = True
+            if self.current_color and local in PAINTS and paintable(value):
                 value = "currentColor"
             if root and attr.name in has_size:
                 has_size[attr.name] = True
                 if self.size:
                     value = format_size(self.size)
             written.append(f"{name}={attribute_value(value)}")
+        if root and self.current_color and not has_fill:
+            written.append('fill="currentColor"')
         if root and self.size:
             written.extend(f'{side}="{format_size(self.size)}"' for side, present in has_size.items() if not present)
         if root:
