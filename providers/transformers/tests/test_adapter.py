@@ -228,6 +228,28 @@ class TestCharacterConsistency(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_sample_times_start_at_the_first_picture(self):
+        import av
+        from fractions import Fraction
+
+        path = os.path.join(self.tmp.name, "offset.mp4")
+        with av.open(path, mode="w") as out:
+            stream = out.add_stream("mpeg4", rate=8)
+            stream.width = stream.height = 128
+            stream.pix_fmt = "yuv420p"
+            picture = _draw_test_character(size=(128, 128))
+            for i in range(24):
+                frame = av.VideoFrame.from_image(picture)
+                frame.time_base = Fraction(1, 8)
+                frame.pts = i + 80
+                for packet in stream.encode(frame):
+                    out.mux(packet)
+            for packet in stream.encode():
+                out.mux(packet)
+        frames, meta = self.cc._sample_video_frames(path, 2)
+        self.assertEqual([t for _, t, _ in frames], [0, 0.5, 1, 1.5, 2, 2.5])
+        self.assertEqual(meta["duration_seconds"], 3.0)
+
     def test_describe_lists_character_consistency(self):
         import io
         import json

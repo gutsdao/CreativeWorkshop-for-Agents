@@ -549,6 +549,7 @@ def _sample_video_frames(
 
         interval = 1.0 / sample_rate
         next_sample_time = 0.0
+        origin = None
         last_time = 0.0
         total_decoded = 0
         width, height = 0, 0
@@ -558,7 +559,10 @@ def _sample_video_frames(
             if width == 0:
                 width, height = frame.width, frame.height
             if frame.pts is not None:
-                t_sec = float(frame.pts * time_base)
+                # Report times from the first picture, even if the stream starts at a nonzero PTS.
+                if origin is None:
+                    origin = frame.pts * time_base - idx / avg_fps
+                t_sec = float(frame.pts * time_base - origin)
             else:
                 t_sec = idx / avg_fps
             if t_sec < 0.0:
