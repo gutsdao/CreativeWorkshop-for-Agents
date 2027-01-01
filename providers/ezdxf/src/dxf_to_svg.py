@@ -261,7 +261,7 @@ def _extract_primitives(doc, collected, include_text, default_stroke_mm, uniform
                 "bounds": [p1, p2],
             })
         elif dxftype == "CIRCLE":
-            c = entity.dxf.center
+            c = entity.ocs().to_wcs(entity.dxf.center)
             cx, cy = float(c.x) * unit_to_out, float(c.y) * unit_to_out
             r = abs(float(entity.dxf.radius)) * unit_to_out
             if r <= 0:

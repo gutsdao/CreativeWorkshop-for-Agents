@@ -546,6 +546,20 @@ class DxfToSvgTests(unittest.TestCase):
         self.assertAlmostEqual(props["width"], 80.0, places=3)
         self.assertAlmostEqual(props["height"], 10.0, places=3)
 
+    def test_mirrored_block_keeps_a_circle_at_the_line_endpoint(self):
+        doc = ezdxf.new()
+        block = doc.blocks.new(name="hub")
+        block.add_line((0, 0), (10, 0))
+        block.add_circle((10, 0), 2)
+        doc.modelspace().add_blockref("hub", (0, 0), dxfattribs={"xscale": -1})
+
+        root, _, _ = self._parse_svg(self._call(self._save_dxf(doc)))
+        line = root.find(".//{*}line")
+        circle = root.find(".//{*}circle")
+        self.assertLess(float(line.get("x2")), float(line.get("x1")))
+        for axis in ("x", "y"):
+            self.assertAlmostEqual(float(circle.get("c" + axis)), float(line.get(axis + "2")))
+
     def test_array_inserts_export_every_grid_instance(self):
         fixture = os.path.join(ROOT, "conformance", "fixtures", "drawing", "array-insert.dxf")
         root, props, _ = self._parse_svg(self._call(fixture))
