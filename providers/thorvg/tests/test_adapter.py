@@ -579,6 +579,38 @@ class TestExportRigLottie(unittest.TestCase):
         self.assertNotIn("error", r, r.get("error"))
         self.assertGreaterEqual(r["result"]["outputs"]["frames"]["props"]["frames"], 2)
 
+    def test_opacity_only_motion_fades_the_attached_artwork(self):
+        import thorvg_python as tvg
+
+        rig = {"format": "cw-rig-2d@1", "name": "fade", "canvas": {"width": 100, "height": 100},
+               "bones": [{"name": "base", "parent": None, "x": 50, "y": 50}],
+               "layers": [{"name": "flag", "file": "layers/flag.png", "x": 40, "y": 40,
+                           "width": 20, "height": 20, "bone": "base", "opacity": 50}]}
+        path = self._make_custom_rig(rig, {"layers/flag.png": self._png_bytes(20, 20)})
+        motion = os.path.join(self.tmp.name, "fade.json")
+        with open(motion, "w", encoding="utf-8") as f:
+            json.dump({"fps": 10, "duration": 1, "loop": False, "easing": "linear",
+                       "bones": {"base": {"opacity": [{"frame": 0, "v": 100}, {"frame": 5, "v": 0}]}}}, f)
+        reply = self.ask_export(path, motion, preset="none")
+        self.assertNotIn("error", reply)
+        out = reply["result"]["outputs"]["animation"]
+        self.assertTrue(out["props"]["frames_changed"])
+        engine = tvg.Engine()
+        engine.init(threads=0)
+        animation, canvas = tvg.LottieAnimation(engine), tvg.SwCanvas(engine)
+        picture = animation.get_picture()
+        with open(out["path"], "rb") as f:
+            self.assertEqual(picture.load_data(f.read(), "lottie", None, copy=True), tvg.Result.SUCCESS)
+        picture.set_size(100, 100)
+        canvas.set_target(100, 100, cs=tvg.Colorspace.ABGR8888S)
+        canvas.add(picture)
+        for frame, alpha in ((0, 127), (2, 76), (5, 0), (8, 0)):
+            animation.set_frame(frame)
+            canvas.update()
+            canvas.draw(True)
+            canvas.sync()
+            self.assertAlmostEqual(canvas.get_pillow().getpixel((50, 50))[3], alpha, delta=2)
+
     def test_custom_motion_and_exact_kinematics(self):
         # Simple 2-bone arm: root at (150, 100), forearm at (150, 160), vertical red bar 20x60 attached to forearm
         rig_doc = {

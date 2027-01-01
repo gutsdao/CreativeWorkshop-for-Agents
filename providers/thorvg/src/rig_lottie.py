@@ -118,7 +118,8 @@ def export_lottie(rig_path, settings, out_dir, motion_path=None):
             # Verify with embedded base64 images so ThorVG can load the JSON directly in memory
             verify_doc = _with_embedded_assets(lottie_doc, raw_images)
         verified, frames_changed, verify_warnings = _verify_with_thorvg(
-            verify_doc, raw_images, total_frames, expect_motion=bool(tracks) and (applied_preset != "none")
+            verify_doc, raw_images, total_frames, expect_motion=bool(tracks) and (applied_preset != "none"),
+            artwork=rig["layers"]
         )
         warnings.extend(verify_warnings)
 
@@ -558,7 +559,10 @@ def _assemble_lottie(rig, layer_images, bones, bone_map, tracks, canvas_w, canva
             "refId": asset_id,
             "sr": 1,
             "ks": {
-                "o": {"a": 0, "k": round(layer_opacity, 3)},
+                # Lottie parenting carries transforms, but the image must carry its own fade.
+                "o": _encode_scalar_track(
+                    [(frame, value * layer_opacity / 100, easing)
+                     for frame, value, easing in tracks.get(bone_name, {}).get("opacity", [])], layer_opacity),
                 "r": {"a": 0, "k": 0},
                 "a": {"a": 0, "k": [0, 0, 0]},
                 "s": {"a": 0, "k": [100, 100, 100]},
@@ -600,7 +604,7 @@ def _assemble_lottie(rig, layer_images, bones, bone_map, tracks, canvas_w, canva
 
         bone_tracks = tracks.get(name, {})
         ks = {
-            "o": _encode_scalar_track(bone_tracks.get("opacity"), default=100.0),
+            "o": {"a": 0, "k": 100},
             "r": _encode_scalar_track(bone_tracks.get("rotation"), default=0.0),
             "p": _encode_position_track(bone_tracks.get("position"), base_x, base_y),
             "a": {"a": 0, "k": [0, 0, 0]},
@@ -698,7 +702,7 @@ def _encode_scale_track(keyframes):
     return {"a": 1, "k": encoded}
 
 
-def _verify_with_thorvg(lottie_doc, raw_images, total_frames, expect_motion):
+def _verify_with_thorvg(lottie_doc, raw_images, total_frames, expect_motion, artwork=None):
     """Render sampled frames through ThorVG to verify assets decode and motion renders cleanly."""
     warnings = []
     engine = tvg.Engine()
@@ -733,19 +737,31 @@ def _verify_with_thorvg(lottie_doc, raw_images, total_frames, expect_motion):
         raise RuntimeError("ThorVG failed to add animation to canvas")
 
     sample_frames = sorted({0, max(1, total_frames // 4), max(1, total_frames // 2)})
-    rendered = []
+    rendered, clear = [], []
     for fnum in sample_frames:
         anim.set_frame(min(fnum, total_frames - 1))
         if canvas.update() != tvg.Result.SUCCESS or canvas.draw(True) != tvg.Result.SUCCESS or canvas.sync() != tvg.Result.SUCCESS:
             raise RuntimeError(f"ThorVG failed to draw verification frame {fnum}")
         img = canvas.get_pillow()
         if img.getbbox() is None:
+            clear.append(fnum)
+        rendered.append(img.tobytes())
+
+    if clear:
+        if not artwork or len(clear) == len(rendered) or not any(layer["ks"]["o"]["a"] for layer in lottie_doc["layers"]):
             raise Stop(
                 "animation.nothing-drawn",
-                f"verification frame {fnum} rendered completely empty",
+                f"verification frame {clear[0]} rendered completely empty",
                 "check that layer PNGs have visible pixels inside the rig canvas",
             )
-        rendered.append(img.tobytes())
+        # A fade can intentionally leave a frame clear. Still check every sampled pose
+        # with the original artwork opacity, so missing art and off-canvas poses fail.
+        layers = list(lottie_doc["layers"])
+        for i, layer in enumerate(artwork):
+            opacity = layer.get("opacity")
+            original = _encode_scalar_track(None, 100 if opacity is None else float(opacity))
+            layers[i] = {**layers[i], "ks": {**layers[i]["ks"], "o": original}}
+        _verify_with_thorvg({**lottie_doc, "layers": layers}, raw_images, total_frames, False)
 
     frames_changed = any(buf != rendered[0] for buf in rendered[1:])
     if expect_motion and not frames_changed:

@@ -18,6 +18,8 @@ bin/cw run animation.render.frames hero-wave.json -o preview-frames.zip
 
 ## Custom keyframes
 
+A bone’s opacity scales the original opacity of each picture attached directly to it. Child bones keep their own opacity.
+
 Pass a JSON file via `--motion` to animate specific bones with `rotation` (degrees), `position` (delta `[dx, dy]` from rest pose), `scale` (`[sx, sy]` percent), and `opacity` (`0..100`). Keyframes accept `t` (seconds) or `frame`, plus named easing (`linear`, `ease-in`, `ease-out`, `ease-in-out`, `bounce`, `hold`) or a 4-number cubic bezier `[ox, oy, ix, iy]`:
 
 ```json
