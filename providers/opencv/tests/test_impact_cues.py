@@ -307,6 +307,28 @@ class ImpactCues(unittest.TestCase):
                 with self.assertRaisesRegex(ic.Unreadable, "too long"):
                     ic.analyze(path)
 
+    def test_cropped_high_contrast_bounce_stays_impact_without_false_cuts_or_flash(self):
+        with tempfile.TemporaryDirectory() as out:
+            frames = []
+            for i in range(28):
+                img = np.full((480, 960, 3), 40, dtype=np.uint8)
+                y = 388 - 36 * min(8, abs(13 - i))
+                cv2.circle(img, (720, y), 50, (230, 230, 230), -1)
+                frames.append(img)
+            path = os.path.join(out, "cropped_bounce.avi")
+            writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"FFV1"), 25.0, (960, 480))
+            for f in frames:
+                writer.write(f)
+            writer.release()
+
+            for settings in ({}, {"region": "0.5,0,0.5,1"}):
+                report, _ = run(path, out, settings)
+                self.assertEqual(report["scene_cuts"], [], settings)
+                flashes = [c for c in report["cues"] if c["kind"] == "flash"]
+                self.assertEqual(flashes, [], (settings, report["cues"]))
+                impacts = [c["frame"] for c in report["cues"] if c["kind"] == "impact"]
+                self.assertTrue(any(abs(frame - 13) <= 1 for frame in impacts), (settings, report["cues"]))
+
     def test_bad_settings_and_unreadable_input(self):
         with tempfile.TemporaryDirectory() as out:
             for settings in ({"kinds": "boom"}, {"region": "0.5,0.5,0.8,0.2"}, {"region": "a,b"}):

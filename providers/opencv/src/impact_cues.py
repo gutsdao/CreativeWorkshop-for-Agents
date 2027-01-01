@@ -98,6 +98,7 @@ def measure_pair(out, a, b):
     out["center"].append(center)
     out["box"].append(box)
     out["raw"].append(float(raw.mean()))
+    out["area"].append(float((diff > 15).mean()))
     out["left"].append(float((diff > 30).mean()) / max(float((raw > 30).mean()), 1e-6))
     out["lum"].append(float(b.mean() - a.mean()))
     out["level"].append(float(b[inner].mean()))
@@ -108,7 +109,7 @@ def finish_measurements(out):
 
 
 def new_measurements():
-    return {k: [] for k in ("g", "energy", "center", "box", "raw", "left", "lum", "level")}
+    return {k: [] for k in ("g", "energy", "center", "box", "raw", "area", "left", "lum", "level")}
 
 
 def robust_limit(values, k):
@@ -122,7 +123,9 @@ def robust_limit(values, k):
 
 def find_break(k, frames, count, s, cuts, flashes):
     """Classify the transition at k and return the next pair to check."""
-    unexplained = s["raw"][k] > 6 and s["left"][k] > 0.5 and (s["raw"][k] > 12 or s["left"][k] > 0.9)
+    # A true cut or flash changes a broad part of the frame, not just one small moving subject.
+    unexplained = (s["raw"][k] > 6 and s["area"][k] > 0.25 and s["left"][k] > 0.5
+                   and (s["raw"][k] > 12 or s["left"][k] > 0.9))
     if unexplained:
         # A flash returns to the original shot within one or two frames.
         # Find the closest return, including one that fades in two steps.
