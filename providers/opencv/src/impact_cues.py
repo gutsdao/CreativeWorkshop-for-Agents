@@ -121,20 +121,26 @@ def robust_limit(values, k):
 
 
 def find_break(k, frames, count, s, cuts, flashes):
-    """Classify pair k (between frames k and k+1) as a hard cut or a flash."""
+    """Classify the transition at k and return the next pair to check."""
     unexplained = s["raw"][k] > 6 and s["left"][k] > 0.5 and (s["raw"][k] > 12 or s["left"][k] > 0.9)
-    if not unexplained:
-        return
-    # A flash or a cut? After a flash the picture returns to what it was.
-    def alike(i, j):
-        return (0 <= i < count and j < count
-                and np.abs(frames[j] - frames[i]).mean() < 0.35 * s["raw"][k])
-    if any(alike(k, a) for a in (k + 2, k + 3)):
-        flashes[k] = max(abs(s["lum"][k]), 0.5 * s["raw"][k])
-    elif any(start in flashes and alike(start, k + 1) for start in (k - 1, k - 2)):
-        return   # the picture coming back after a flash is not a cut
-    else:
+    if unexplained:
+        # Skip the return as well as the flash. If both frames are close
+        # to the original, count the later one only when it also looks
+        # like a return relative to the last step of the fade.
+        limit = 0.35 * s["raw"][k]
+        end = None
+        for i in (k + 2, k + 3):
+            if i >= count:
+                break
+            difference = np.abs(frames[i] - frames[k]).mean()
+            if difference < limit:
+                end = i
+                limit = min(difference, 0.35 * s["raw"][i]) if i + 1 < count else 0
+        if end is not None:
+            flashes[k] = max(abs(s["lum"][k]), 0.5 * s["raw"][k])
+            return end
         cuts.add(k)
+    return k + 1
 
 
 def scan(path, region=None):
@@ -152,13 +158,12 @@ def scan(path, region=None):
         count = len(times)
         while next_pair < count - 1:
             k = next_pair
-            # Pair k looks ahead to frame k+3 and back to frame k-2.
+            # Pair k looks ahead to frame k+3.
             if not final and k + 3 >= count:
                 break
-            find_break(k, window, count, out, cuts, flashes)
-            next_pair += 1
+            next_pair = find_break(k, window, count, out, cuts, flashes)
         for i in list(window):
-            if i < next_pair - 2 and i != count - 1:
+            if i < next_pair:
                 del window[i]
 
     with closing(iter_frames(path, region)) as stream:
