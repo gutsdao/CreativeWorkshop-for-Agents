@@ -543,6 +543,18 @@ class LipSyncPipelineTests(unittest.TestCase):
         self.assertAlmostEqual(mid_rests[0]["start"], 1.5, places=3)
         self.assertAlmostEqual(mid_rests[0]["end"], 2.0, places=3)
 
+    def test_an_isolated_cue_does_not_stop_smoothing_after_an_unknown_word(self):
+        raw = [
+            {"start": 0.00, "end": 0.01, "viseme": "C"},
+            {"start": 0.01, "end": 0.50, "viseme": "X", "unknown": True},
+            {"start": 0.50, "end": 0.52, "viseme": "D"},
+            {"start": 0.52, "end": 1.00, "viseme": "E"},
+        ]
+        self.assertEqual(
+            self.ls.smooth_cues(raw, min_hold=0.04),
+            raw[:2] + [{"start": 0.50, "end": 1.00, "viseme": "E"}],
+        )
+
     def test_min_hold_smoothing_merges_brief_flashes(self):
         raw = [
             {"start": 0.0, "end": 0.30, "viseme": "X"},

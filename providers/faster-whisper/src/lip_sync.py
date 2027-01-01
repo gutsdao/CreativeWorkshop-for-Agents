@@ -496,14 +496,17 @@ def smooth_cues(cues: list[dict], min_hold: float) -> list[dict]:
         return items
 
     changed = True
-    frozen: set[int] = set()
     while changed and len(items) > 1:
         changed = False
         # Pick the shortest cue below min_hold first so smoothing is order-independent.
         short_idx = None
         short_dur = min_hold
         for idx, cue in enumerate(items):
-            if cue.get("unknown") or id(cue) in frozen:
+            if cue.get("unknown"):
+                continue
+            # A cue bounded by unknown words or the ends of the track must stay in place.
+            if ((idx == 0 or items[idx - 1].get("unknown"))
+                    and (idx + 1 == len(items) or items[idx + 1].get("unknown"))):
                 continue
             dur = cue["end"] - cue["start"]
             if dur < short_dur - 1e-9:
@@ -520,9 +523,6 @@ def smooth_cues(cues: list[dict], min_hold: float) -> list[dict]:
         left_ok = left is not None and not left.get("unknown")
         right_ok = right is not None and not right.get("unknown")
         # Choose neighbor: prefer non-rest neighbor when absorbing a speech shape; otherwise longer neighbor.
-        if not left_ok and not right_ok:
-            frozen.add(id(cue))
-            continue
         if not left_ok:
             right["start"] = cue["start"]
         elif not right_ok:
