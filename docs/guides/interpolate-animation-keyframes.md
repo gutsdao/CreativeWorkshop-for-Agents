@@ -20,12 +20,13 @@ bin/cw run animation.keyframe.interpolate keyframes.zip --include-keys false -o 
 
 ## Outputs
 
-- `frames.zip`: numbered PNG sequence (`frame_0001.png` onward) preserving RGBA transparency when present, plus `report.json`.
+- `frames.zip`: numbered 8-bit PNG sequence (`frame_0001.png` onward) preserving RGBA transparency when present, plus `report.json`.
 - `report.json`: per-frame timestamps, eased timing fractions, per-pair motion displacement, bidirectional flow confidence, and warnings.
 - `preview.mp4`: playable H.264 preview of the complete sequence at the requested frame rate.
 
 ## Limitations
 
 - All key drawings in the archive must share the same pixel dimensions (align mixed-size frames first with `animation.frames.align`).
+- Output PNGs are always written at 8 bits per channel (including key frames when `--include-keys` is enabled); 16-bit inputs are down-converted to 8-bit.
 - Minimum frame size is 8x8 pixels; maximum is 4096px per side (16M pixels), up to 200 keyframes and 2000 output frames.
 - Very large pose changes or appearing/disappearing limbs lower flow confidence; when the report warns about large motion, add a breakdown key drawing between those two keys.

@@ -673,9 +673,12 @@ class _PreviewWriter:
         else:
             bgr = bgra[:, :, :3]
         if self.pad_w or self.pad_h:
-            bgr = cv2.copyMakeBorder(
-                bgr, 0, self.pad_h, 0, self.pad_w, cv2.BORDER_CONSTANT, value=(matte, matte, matte)
-            )
+            if self.has_alpha:
+                bgr = cv2.copyMakeBorder(
+                    bgr, 0, self.pad_h, 0, self.pad_w, cv2.BORDER_CONSTANT, value=(matte, matte, matte)
+                )
+            else:
+                bgr = cv2.copyMakeBorder(bgr, 0, self.pad_h, 0, self.pad_w, cv2.BORDER_REPLICATE)
         self.proc.stdin.write(bgr.tobytes())
 
     def close(self):

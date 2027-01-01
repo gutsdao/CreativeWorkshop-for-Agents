@@ -10,7 +10,7 @@ outputs:
   frames:
     type: Archive
     primary: true
-    description: "ZIP archive containing the numbered PNG sequence (key drawings and generated in-betweens) plus report.json"
+    description: "ZIP archive containing the numbered 8-bit PNG sequence (key drawings and generated in-betweens; 16-bit inputs are quantised to 8 bits per channel) plus report.json"
   report:
     type: Data
     description: "JSON report with per-frame timing, bidirectional flow confidence, motion statistics, and warnings when motion is too large"
@@ -41,7 +41,7 @@ settings:
   include_keys:
     type: boolean
     default: true
-    description: "include the original key drawings alongside the generated in-betweens in the output sequence"
+    description: "include the original key drawings alongside the generated in-betweens in the output sequence (saved at 8 bits per channel)"
   loop:
     type: boolean
     default: false

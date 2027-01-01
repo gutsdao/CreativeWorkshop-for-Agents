@@ -2344,6 +2344,20 @@ class KeyframeInterpolate(unittest.TestCase):
             f"{peak_long / mib:.0f} MiB for 50 keys",
         )
 
+    def test_opaque_odd_preview_replicates_edge_without_white_stripe(self):
+        black = np.zeros((97, 121, 3), dtype=np.uint8)
+        zpath = self._pack_zip("black_odd.zip", [("k1.png", black), ("k2.png", black)])
+        outputs = self._invoke(zpath, inbetweens=1)
+        cap = cv2.VideoCapture(outputs["preview"]["path"])
+        try:
+            ok, frame = cap.read()
+        finally:
+            cap.release()
+        self.assertTrue(ok)
+        self.assertEqual(frame.shape[:2], (98, 122))
+        self.assertLess(float(frame[:, -1].mean()), 16.0, "right padded column should stay dark, not matte white")
+        self.assertLess(float(frame[-1, :].mean()), 16.0, "bottom padded row should stay dark, not matte white")
+
     def test_total_decoded_size_is_checked_from_headers(self):
         import struct
         import zipfile
