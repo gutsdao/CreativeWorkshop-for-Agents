@@ -291,11 +291,11 @@ def plan_alignment(frames, options):
             elif not options["trim"] and (x0 < 0 or y0 < 0 or x1 > width or y1 > height):
                 p["cut_border"] = True
         if clipped:
-            need_w = int(math.ceil(max_x - min_x - 1e-9)) + 2 * pad
-            need_h = int(math.ceil(max_y - min_y - 1e-9)) + 2 * pad
             raise AlignError(
                 f"the visible content of {', '.join(clipped[:10])} would be cut off on a {width}x{height} canvas",
-                f"use a canvas of at least {need_w}x{need_h}, leave canvas_width and canvas_height at 0, or reduce padding")
+                "leave canvas_width and canvas_height at 0 to fit automatically, or allow at least "
+                f"{math.ceil(-min_x)} pixels left, {math.ceil(max_x)} right, "
+                f"{math.ceil(-min_y)} above and {math.ceil(max_y)} below the anchor")
     return {"size": (width, height), "target": target, "placements": placements, "empty": empty_names}
 
 

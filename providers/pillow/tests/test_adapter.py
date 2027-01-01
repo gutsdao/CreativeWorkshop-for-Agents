@@ -3117,6 +3117,18 @@ class FramesAlignTest(unittest.TestCase):
         box = alpha.getbbox()
         return box
 
+    def test_off_center_feet_report_the_space_on_each_side_of_the_anchor(self):
+        image = Image.new("RGBA", (100, 100))
+        image.paste("red", (0, 0, 100, 70))
+        image.paste("blue", (0, 70, 20, 100))
+        frames = self.zip_frames([("flag.png", image)])
+        settings = {"canvas_width": 100, "canvas_height": 100, "padding": 0}
+        reply = self.call("animation.frames.align@1", frames, settings)
+        self.assertIn("10 pixels left, 90 right", reply["error"]["data"]["fix"])
+        settings["canvas_width"] = 180
+        _, images, _ = self.aligned(self.call("animation.frames.align@1", frames, settings))
+        self.assertEqual(images[0].getchannel("A").getbbox(), (80, 0, 180, 100))
+
     def test_feet_stay_in_place_across_frames_of_different_sizes(self):
         frames = self.zip_frames([
             ("walk_1.png", self.character((40, 60), (10, 50))),
