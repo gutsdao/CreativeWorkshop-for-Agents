@@ -19,6 +19,7 @@ BIN_CHUNK = 0x004E4942
 COMPONENT_BYTES = {5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4}
 TYPE_COUNT = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16}
 INDEX_TYPES = (5121, 5123, 5125)
+QUANTIZED_POSITION_TYPES = (5120, 5121, 5122, 5123, 5126)
 LISTED = 20          # how many face or vertex numbers a message names before it says "and more"
 
 
@@ -214,6 +215,9 @@ def _check_accessors(doc, views, report):
 def _check_meshes(doc, accessors, report):
     meshes = doc.get("meshes") or []
     materials = doc.get("materials") or []
+    extensions = set(doc.get("extensionsUsed") or ()) | set(doc.get("extensionsRequired") or ())
+    quantized = "KHR_mesh_quantization" in extensions
+    position_types = QUANTIZED_POSITION_TYPES if quantized else (5126,)
     for m, mesh in enumerate(meshes):
         primitives = mesh.get("primitives") if isinstance(mesh, dict) else None
         if not primitives:
@@ -233,8 +237,10 @@ def _check_meshes(doc, accessors, report):
                 elif isinstance(accessors[index], dict):
                     counts.add(accessors[index].get("count"))
                     if name == "POSITION" and (accessors[index].get("type") != "VEC3"
-                                               or accessors[index].get("componentType") != 5126):
-                        report.error("primitive.position", "POSITION must be float VEC3", where)
+                                               or accessors[index].get("componentType") not in position_types):
+                        msg = ("POSITION must be float or quantized integer VEC3" if quantized
+                               else "POSITION must be float VEC3")
+                        report.error("primitive.position", msg, where)
             if len(counts) > 1:
                 report.error("primitive.attribute-count", "attributes of one primitive have different counts", where)
             mode = prim.get("mode", 4)

@@ -1158,5 +1158,37 @@ class FormatValidateTests(unittest.TestCase):
             self.assertEqual(a.read(), b.read())
 
 
+    def test_quantized_position_requires_khr_mesh_quantization(self):
+        import validate_format
+        accessors = [{"type": "VEC3", "componentType": 5122, "count": 3, "normalized": True}]
+        base = {"meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}]}
+
+        # Without KHR_mesh_quantization, non-float POSITION must still fail.
+        core_report = validate_format.Report()
+        validate_format._check_meshes(base, accessors, core_report)
+        self.assertTrue(any(e["code"] == "primitive.position" and "float VEC3" in e["message"]
+                            for e in core_report.errors))
+
+        # With KHR_mesh_quantization declared, normalized signed-short VEC3 is valid.
+        quant_doc = {
+            **base,
+            "extensionsUsed": ["KHR_mesh_quantization"],
+            "extensionsRequired": ["KHR_mesh_quantization"],
+        }
+        quant_report = validate_format.Report()
+        validate_format._check_meshes(quant_doc, accessors, quant_report)
+        self.assertEqual(quant_report.errors, [])
+
+        # Float VEC3 remains valid when KHR_mesh_quantization is declared.
+        float_accessors = [{"type": "VEC3", "componentType": 5126, "count": 3}]
+        float_report = validate_format.Report()
+        validate_format._check_meshes(quant_doc, float_accessors, float_report)
+        self.assertEqual(float_report.errors, [])
+
+        # Unsigned int (5125) is not allowed for POSITION even with KHR_mesh_quantization.
+        bad_quant = validate_format.Report()
+        validate_format._check_meshes(quant_doc, [{"type": "VEC3", "componentType": 5125, "count": 3}], bad_quant)
+        self.assertTrue(any(e["code"] == "primitive.position" for e in bad_quant.errors))
+
 if __name__ == "__main__":
     unittest.main()
